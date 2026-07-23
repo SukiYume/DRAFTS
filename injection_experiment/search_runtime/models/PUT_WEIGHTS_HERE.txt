@@ -1,11 +1,12 @@
-权重未随仓库复制。运行注入实验的搜索阶段前，把以下 .pth 放到本目录：
+DRAFTS injection search requires these two files in this directory:
 
-  object_best_model_centernet_conv_tiny_ema_v10.pth # 检测器（默认 centernet_conv_tiny）
-  object_best_model_centernet_conv_tiny_ema.pth    # 可选：旧入口兼容名
-  binary_best_model_conv_small_ema.pth            # 二分类器（默认 convnext_small）
-  binary_best_model_conv_tiny_ema.pth             # 可选：classifier-model-name=convnext_tiny 时
+1. object_best_model_centernet_conv_tiny_ema_v10.pth
+   https://huggingface.co/TorchLight/DRAFTS/resolve/main/object_best_model_centernet_conv_tiny_ema_v10.pth
+   SHA-256: bcad4e710f5f1ccd3c8609d35a8d3fbfc36abd1d85bfefd035e945a573fb0629
 
-来源（原始位置）：
-  C:\Users\username\Desktop\WorkShop\LPT\bssearch\drafts_injection_paper\injection\search_runtime\models\
-（或远端对应目录）。检测器也可直接换成本套件 2_centernet_train 训出的最新 centernet 权重。
-注：本套件只保留 CenterNet 检测器权重，无需其它检测器权重。
+2. binary_best_model_conv_small_ema.pth
+   https://huggingface.co/TorchLight/DRAFTS/resolve/main/binary_best_model_conv_small_ema.pth
+   SHA-256: 2055745aab76ddc16074516aa7b9aafdfaedf16df37ce8924389573eab27ffd8
+
+Download both files from:
+https://huggingface.co/TorchLight/DRAFTS

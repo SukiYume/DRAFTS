@@ -15,12 +15,7 @@ from typing import List, Optional, Tuple
 
 
 DEFAULT_DATA_PATHS = [
-    '/path/to/observations/observation_06/',
-    '/path/to/observations/observation_07/',
-    '/path/to/observations/observation_08/',
-    '/path/to/observations/observation_10/',
-    '/path/to/observations/observation_13/',
-    '/path/to/observations/observation_22/',
+    '/path/to/CRAFTS/',
 ]
 DEFAULT_OUTPUT = '/path/to/observations/CRAFTS/task_manifest_zd202x_1_1_2bit.json'
 
