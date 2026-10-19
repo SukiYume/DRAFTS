@@ -26,6 +26,7 @@
 """
 
 import os, json
+from statistics import NormalDist
 import numpy as np
 import cupy as cp
 from astropy.io import fits
@@ -79,10 +80,11 @@ class ProcessConfig:
     # 性能
     prefix_channel_chunk: int      = 512    # 每轮窗口和覆盖的细通道数
     fits_prefetch_workers: int     = 2      # FITS 读取线程数兼预读深度；1 为串行
-    # RFI：*_sigma 均为稳健标准差 1.4826 × MAD 的倍数；*_bins 均以 393.216 us 统计格计
+    # RFI：*_sigma 均为稳健标准差的倍数（活跃格由下侧分位数换算，entropy 与零 DM 用 1.4826 × MAD）；*_bins 均以 393.216 us 统计格计
     rfi_filter: bool               = True
-    rfi_active_sigma: float        = 3.0    # 宽带活跃时间格阈值；活跃格不参与通道均值与 entropy 统计，数据不屏蔽
+    rfi_active_sigma: float        = 3.0    # 宽带活跃时间格阈值（高于安静电平的标准差倍数）；活跃格不参与通道均值、entropy 与零 DM 的 CV 统计，数据不屏蔽
     rfi_active_smooth_bins: int    = 64     # 判定活跃格前逐格通道中位数的平滑格数（≈ 25 ms）
+    rfi_active_quantile: float     = 0.3    # 活跃格判定的安静电平分位数；宽带脉冲占窗口不超过 1 - 该值时仍能判出
     rfi_entropy_sigma: float       = 13.5   # entropy 偏离中位数（双边）超过该倍数的通道屏蔽；13.5 σ ≈ 20 MAD
     rfi_entropy_max_time_bins: int = 4096   # 慢变尺度 entropy 时间方向压缩到的最多点数；另在不压缩的统计分辨率上再判一次
     rfi_zero_dm_filter: bool       = False  # 零 DM 时间掩码默认关闭：它会切掉宽于色散延迟的真实宽脉冲（如 LPT）
@@ -426,7 +428,7 @@ void make_coarse_time(const unsigned short* raw_data, float* coarse_time,
 def robust_outliers_gpu(values_gpu, nsigma, floor=0.0, two_sided=False):
     """偏离中位数超过 nsigma 倍稳健标准差（1.4826 × MAD）的点；two_sided 为 False 时只判高于中位数。
 
-    活跃格、entropy、零 DM 三处阈值统一用这一约定；``floor`` 是稳健标准差的数值下限，保护 MAD 为 0 的常量输入。
+    entropy、零 DM 两处阈值统一用这一约定；``floor`` 是稳健标准差的数值下限，保护 MAD 为 0 的常量输入。
     """
 
     deviation = values_gpu - cp.median(values_gpu)
@@ -445,8 +447,9 @@ def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
     时间格后重求通道均值 → 两种时间尺度的 entropy 判坏。
 
     ``valid_bins_gpu`` 为 False 的时间格（补齐段）不参与统计，None 表示全部有效。返回
-    ``(coarse_mean_gpu, bad_channel_gpu, normalized_gpu)``：通道均值为原始单位（RFI 开启时只取非活跃时间格）；
-    normalized_gpu 是归一化到通道均值 1 的有效时间格统计矩阵，供零 DM 判定，RFI 关闭时为 None。
+    ``(coarse_mean_gpu, bad_channel_gpu, normalized_gpu, quiet_gpu)``：通道均值为原始单位（RFI 开启时只取非活跃时间格）；
+    normalized_gpu 是归一化到通道均值 1 的有效时间格统计矩阵，quiet_gpu 是其中的非活跃时间格，两者供零 DM 判定，
+    RFI 关闭时均为 None。
     """
 
     input_time      = int(raw_data_gpu.shape[0])
@@ -458,18 +461,24 @@ def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
     if valid_bins_gpu is not None: coarse_time_gpu = coarse_time_gpu[valid_bins_gpu]
     coarse_mean_gpu = coarse_time_gpu.mean(axis=0)
     bad_channel_gpu = cp.zeros(coarse_count, dtype=cp.bool_)
-    if not cfg.rfi_filter: return coarse_mean_gpu, bad_channel_gpu, None
+    if not cfg.rfi_filter: return coarse_mean_gpu, bad_channel_gpu, None, None
 
     # 与消色散输入相同的带通归一化 (x + p) / (通道均值 + p)，p = pol_count：总强度是 p 路偏振之和，即在单偏振量级上
     # 全局 +1，与 binary 预处理一致，避免通道均值接近 0 时被放大。
     offset           = np.float32(pol_count)
     coarse_time_gpu += offset
     coarse_time_gpu /= coarse_mean_gpu + offset
-    # 宽带活跃时间格：逐格通道中位数平滑 rfi_active_smooth_bins 格后，高于其中位数 rfi_active_sigma 倍稳健标准差。
-    # 宽于色散延迟的脉冲（如 LPT）与宽带电平抬升会同时抬高所有通道的方差，使 entropy 的 MAD 阈值失效；活跃格只是
-    # 不参与通道均值与 entropy 统计，数据本身不屏蔽。阈值不低于中位数，活跃格不超过一半。
-    level_gpu        = uniform_filter1d(cp.median(coarse_time_gpu, axis=1), cfg.rfi_active_smooth_bins, mode='nearest')
-    active_gpu       = robust_outliers_gpu(level_gpu, cfg.rfi_active_sigma)
+    # 宽带活跃时间格：逐格通道中位数平滑 rfi_active_smooth_bins 格后，高于安静电平 rfi_active_sigma 倍标准差。安静电平的均值与
+    # 标准差由 rfi_active_quantile 及其 1/3 两个下侧分位数按正态分布换算，宽带脉冲占窗口不超过 1 - rfi_active_quantile 时
+    # 仍能判出。宽于色散延迟的脉冲（如 LPT）与宽带电平抬升会同时抬高所有通道的方差，使 entropy 的 MAD 阈值失效；活跃格只是
+    # 不参与通道均值、entropy 与零 DM 的 CV 统计，数据本身不屏蔽。阈值不低于 rfi_active_quantile 分位，活跃格不超过
+    # 1 - rfi_active_quantile。
+    level_gpu            = uniform_filter1d(cp.median(coarse_time_gpu, axis=1), cfg.rfi_active_smooth_bins, mode='nearest')
+    quantiles            = (cfg.rfi_active_quantile, cfg.rfi_active_quantile / 3)
+    upper_gpu, lower_gpu = cp.percentile(level_gpu, [100 * q for q in quantiles])
+    z_upper, z_lower     = (NormalDist().inv_cdf(q) for q in quantiles)
+    sigma_gpu            = (upper_gpu - lower_gpu) / (z_upper - z_lower)
+    active_gpu           = level_gpu > upper_gpu + (cfg.rfi_active_sigma - z_upper) * sigma_gpu
     # 通道均值只在非活跃时间格上求，宽带活跃段（如 LPT 脉冲）不会抬高均值；已归一化矩阵在这些格上的均值即所需缩放。
     quiet_gpu        = coarse_time_gpu[~active_gpu]
     scale_gpu        = quiet_gpu.mean(axis=0, dtype=cp.float64).astype(cp.float32)
@@ -494,31 +503,27 @@ def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
         print(f'[RFI] masked {int(cp.count_nonzero(bad_channel_gpu).get())}/{coarse_count} coarse channels; '
               f'{int(cp.count_nonzero(active_gpu).get())}/{active_gpu.size} active bins excluded from channel statistics')
 
-    return coarse_mean_gpu, bad_channel_gpu, coarse_time_gpu
+    return coarse_mean_gpu, bad_channel_gpu, coarse_time_gpu, quiet_gpu
 
 
-def rfi_zero_dm_mask_gpu(normalized_gpu, bad_channel_gpu, valid_bins_gpu, rfi_time_bins, cfg):
-    """零 DM 时间掩码：好通道的零 DM 平均高于中位数 rfi_zero_dm_sigma 倍稳健标准差，且高于 1 + rfi_zero_dm_cv_sigma × CV
-    的好通道占比达到 rfi_zero_dm_occupancy 的时间格判坏。
+def rfi_zero_dm_mask_gpu(normalized_gpu, quiet_gpu, bad_channel_gpu, valid_bins_gpu, rfi_time_bins, cfg):
+    """零 DM 时间掩码：只看好通道，零 DM 平均高于中位数 rfi_zero_dm_sigma 倍稳健标准差、且高于 1 + rfi_zero_dm_cv_sigma × CV
+    的通道占比达到 rfi_zero_dm_occupancy 的时间格判坏。CV 取好通道在非活跃时间格（quiet_gpu）上的时间标准差中位数。
 
     判定只在有效时间格上做，放回长 rfi_time_bins 的完整时间轴后向两侧各扩 rfi_zero_dm_dilate_bins 格，紧邻坏时间格的
-    补齐段格也会因此被标上（消色散时取归一化均值 1）。``normalized_gpu`` 会被原位改写（坏通道置零）；为 None（RFI 关闭）时不判。
+    补齐段格也会因此被标上（消色散时取归一化均值 1）。RFI 关闭（quiet_gpu 为 None）或没有好通道时不判。
     """
 
     bad_time_gpu = cp.zeros(rfi_time_bins, dtype=cp.bool_)
-    if normalized_gpu is None or not cfg.rfi_zero_dm_filter: return bad_time_gpu
-    good_gpu         = ~bad_channel_gpu
-    # 好通道全坏时分母取 1：此时零 DM 序列全为 0、占比为 0，两个判据都不成立，不会误标。
-    good_count_gpu   = cp.maximum(cp.count_nonzero(good_gpu), 1).astype(cp.float32)
-    # 输入已按非活跃时间格的通道均值归一化，标准差即 (x + pol_count) 的 CV。
-    reference_cv_gpu = cp.nan_to_num(cp.nanmedian(cp.where(good_gpu, normalized_gpu.std(axis=0), cp.nan)), nan=0.0)
-    normalized_gpu[:, bad_channel_gpu] = np.float32(0.0)
-    zero_dm_gpu      = normalized_gpu.sum(axis=1) / good_count_gpu
-    occupied_gpu     = normalized_gpu > np.float32(1.0) + np.float32(cfg.rfi_zero_dm_cv_sigma) * reference_cv_gpu
-    occupancy_gpu    = cp.count_nonzero(occupied_gpu, axis=1) / good_count_gpu
+    if quiet_gpu is None or not cfg.rfi_zero_dm_filter or bad_channel_gpu.all(): return bad_time_gpu
+    # 输入已按非活跃时间格的通道均值归一化，标准差即 (x + pol_count) 的 CV；与 entropy 一样只用非活跃时间格，宽脉冲不会
+    # 抬高 CV、放宽占用率阈值。
+    good_gpu      = normalized_gpu[:, ~bad_channel_gpu]
+    cv_gpu        = cp.median(quiet_gpu[:, ~bad_channel_gpu].std(axis=0))
+    occupancy_gpu = (good_gpu > 1 + cfg.rfi_zero_dm_cv_sigma * cv_gpu).mean(axis=1)
     bad_time_gpu[slice(None) if valid_bins_gpu is None else valid_bins_gpu] = (
-        robust_outliers_gpu(zero_dm_gpu, cfg.rfi_zero_dm_sigma, floor=1.0e-4)
-        & (occupancy_gpu >= np.float32(cfg.rfi_zero_dm_occupancy)))
+        robust_outliers_gpu(good_gpu.mean(axis=1), cfg.rfi_zero_dm_sigma, floor=1.0e-4)
+        & (occupancy_gpu >= cfg.rfi_zero_dm_occupancy))
     flagged_gpu = bad_time_gpu.copy()
     for shift in range(1, cfg.rfi_zero_dm_dilate_bins + 1):
         bad_time_gpu[shift:]  |= flagged_gpu[:-shift]
@@ -665,8 +670,9 @@ def d_dm_time_g(window, dd_cache, cfg, noise_seed):
         if not valid_bins.any():
             fill_padding_gpu(dd_cache.raw_data_gpu, padding, valid_bins_gpu, noise_seed)
             valid_bins_gpu = None
-    coarse_mean_gpu, bad_channel_gpu, normalized_gpu = rfi_channel_mask_gpu(dd_cache.raw_data_gpu, valid_bins_gpu, cfg)
-    bad_time_gpu = rfi_zero_dm_mask_gpu(normalized_gpu, bad_channel_gpu, valid_bins_gpu, rfi_time_bins, cfg)
+    coarse_mean_gpu, bad_channel_gpu, normalized_gpu, quiet_gpu = rfi_channel_mask_gpu(dd_cache.raw_data_gpu, valid_bins_gpu, cfg)
+    bad_time_gpu = rfi_zero_dm_mask_gpu(normalized_gpu, quiet_gpu, bad_channel_gpu, valid_bins_gpu, rfi_time_bins, cfg)
+    del normalized_gpu, quiet_gpu  # 统计矩阵只供 RFI 判定，消色散前释放
     rfi_mask     = RFIMask(coarse_mean_gpu, bad_channel_gpu, bad_time_gpu)
     # 补齐段从未被零 DM 判坏的真实时间格中抽样，电平、带通、方差和量化分布与真实数据一致。
     if valid_bins_gpu is not None:
@@ -911,6 +917,7 @@ def process_fits_list(fits_list, save_path, model, class_model, cfg, decode_fn,
         'rfi_filter'               : bool(cfg.rfi_filter),
         'rfi_active_sigma'         : float(cfg.rfi_active_sigma),
         'rfi_active_smooth_bins'   : int(cfg.rfi_active_smooth_bins),
+        'rfi_active_quantile'      : float(cfg.rfi_active_quantile),
         'rfi_entropy_sigma'        : float(cfg.rfi_entropy_sigma),
         'rfi_entropy_max_time_bins': int(cfg.rfi_entropy_max_time_bins),
         'rfi_zero_dm_filter'       : bool(cfg.rfi_zero_dm_filter),
