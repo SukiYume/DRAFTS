@@ -143,7 +143,7 @@ CuPy 与 PyTorch 通过 DLPack 共享 GPU 缓冲。DM-time 图、binary cutout �
 
 `fits_prefetch_workers=1` 使用单读取线程；更大的值会增加并行读取数和后续文件预取深度。每个搜索进程拥有独立的预取池和主机缓存。多 GPU 或多 worker 运行时，应结合存储吞吐、主机内存和 GPU 处理速度选择该值，默认值为 `2`。
 
-RFI 统计时间分辨率固定为 393.216 us（49.152 us 数据每 8 点、98.304 us 数据每 4 点），频率轴固定汇总为 512 个 coarse channels。统计矩阵与消色散输入都按 (x + p) / (通道均值 + p) 做带通归一化，p 为合成总强度时相加的偏振数，即在单偏振量级上全局 +1（同 binary 预处理），避免通道均值接近 0 时被放大。宽带活跃时间格（如 LPT 脉冲）指逐时间格通道中位数平滑约 25 ms 后，高于安静电平 `rfi_active_sigma` 倍标准差的时间格；安静电平的均值与标准差由 `rfi_active_quantile`（默认 0.3）及其 1/3 两个下侧分位数按正态分布换算，宽带脉冲占窗口不超过 1 - `rfi_active_quantile` 时仍能判出；entropy 与零 DM 的 `*_sigma` 则是 1.4826 MAD 的倍数。活跃格不参与通道均值、entropy 和零 DM 的 CV 统计，数据本身不屏蔽；entropy 在压缩到最多 `rfi_entropy_max_time_bins` 点与不压缩两种时间尺度上各判一次，任一判坏即屏蔽，分别针对缓慢漂移的窄带线和毫秒周期的脉冲雷达。零 DM 时间掩码默认关闭（`rfi_zero_dm_filter=False`），因为它会切掉宽于色散延迟的真实宽脉冲（如 LPT）；开启后只用好通道：零 DM 平均高于中位数 `rfi_zero_dm_sigma` 倍稳健标准差、且高于 1 + `rfi_zero_dm_cv_sigma` × CV（好通道在非活跃时间格上的时间标准差中位数）的好通道占比达到 `rfi_zero_dm_occupancy` 的时间格判坏，再向两侧各扩 `rfi_zero_dm_dilate_bins` 格。消色散时坏通道取 0，坏时间格取归一化均值 1；坏文件与观测首尾的补齐段不参与统计。该统计分辨率独立于 detector 使用的 `time_factor`。`NCHAN` 可以是 512 的任意正整数倍；GPU 消色散完成后统一平均为 512 通道。`OBSBW < 0` 的 FITS 会在解码时翻转为升频序。
+RFI 统计时间分辨率固定为 393.216 us（49.152 us 数据每 8 点、98.304 us 数据每 4 点），频率轴固定汇总为 512 个 coarse channels。统计矩阵与消色散输入都按 (x + p) / (通道均值 + p) 做带通归一化，p 为合成总强度时相加的偏振数，即在单偏振量级上全局 +1（同 binary 预处理），避免通道均值接近 0 时被放大。逐时间格通道中位数平滑约 25 ms 后高于其中位数 `rfi_active_sigma` 倍稳健标准差（1.4826 MAD；RFI 的 `*_sigma` 参数都用这一约定）的宽带活跃时间格（如 LPT 脉冲）不参与通道均值、entropy 和零 DM 的 CV 统计，数据本身不屏蔽；entropy 在压缩到最多 `rfi_entropy_max_time_bins` 点与不压缩两种时间尺度上各判一次，任一判坏即屏蔽，分别针对缓慢漂移的窄带线和毫秒周期的脉冲雷达。零 DM 时间掩码默认关闭（`rfi_zero_dm_filter=False`），因为它会切掉宽于色散延迟的真实宽脉冲（如 LPT）；开启后只用好通道：零 DM 平均高于中位数 `rfi_zero_dm_sigma` 倍稳健标准差、且高于 1 + `rfi_zero_dm_cv_sigma` × CV（好通道在非活跃时间格上的时间标准差中位数）的好通道占比达到 `rfi_zero_dm_occupancy` 的时间格判坏，再向两侧各扩 `rfi_zero_dm_dilate_bins` 格。消色散时坏通道取 0，坏时间格取归一化均值 1；坏文件与观测首尾的补齐段不参与统计。该统计分辨率独立于 detector 使用的 `time_factor`。`NCHAN` 可以是 512 的任意正整数倍；GPU 消色散完成后统一平均为 512 通道。`OBSBW < 0` 的 FITS 会在解码时翻转为升频序。
 
 ## 未知 DM 盲搜
 
@@ -358,7 +358,7 @@ save_base = "/path/to/drafts_search_output/"
 beam_filter = "M01"
 ```
 
-`prob=0.6`、`section_num=32` 和 `[8]` 是通用入口默认值；`down_sampling_rate_list` 可设为多个正整数做多尺度复查。`classifier_batch_size` 在配置类中默认 16，通用入口设为 32，可按单卡显存降低；`fits_prefetch_workers=2` 控制后台预读，设为 0 使用同步读取。
+`prob=0.6`、`section_num=32` 和 `[8]` 是通用入口默认值；`down_sampling_rate_list` 可设为多个正整数做多尺度复查。`classifier_batch_size` 在配置类中默认 16，通用入口设为 32，可按单卡显存降低；`fits_prefetch_workers=2` 控制读取线程数与后台预读深度，设为 0 时单线程读取、不预读后续文件。
 
 CPU 只读取原始整数 FITS，8-bit 偏振合并、2-bit 解包和频率翻转在 GPU 完成，读取与解码代码和 `d-center-binary-core.py` 完全相同：总强度按 `NPOL`/`POL_TYPE` 合成（单偏振或 IQUV 取第 0 路，其余取前两路之和）。融合 CUDA kernel 按细通道的原始采样时移取值，再做时间和频率平均，并除以合成的偏振数得到单偏振量级。每个输入块只消色散一次，公共时间平均倍率取所有倍率的最大公约数；各倍率再从公共 512 通道数据做整数倍时间平均，在独立缓冲中预处理和分类。CuPy 输出经 DLPack 零拷贝送入 PyTorch，只有分类分数、命中编号和需要保存的候选图像复制回 CPU。
 

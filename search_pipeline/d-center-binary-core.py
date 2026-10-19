@@ -26,7 +26,6 @@
 """
 
 import os, json
-from statistics import NormalDist
 import numpy as np
 import cupy as cp
 from astropy.io import fits
@@ -80,11 +79,10 @@ class ProcessConfig:
     # 性能
     prefix_channel_chunk: int      = 512    # 每轮窗口和覆盖的细通道数
     fits_prefetch_workers: int     = 2      # FITS 读取线程数兼预读深度；1 为串行
-    # RFI：*_sigma 均为稳健标准差的倍数（活跃格由下侧分位数换算，entropy 与零 DM 用 1.4826 × MAD）；*_bins 均以 393.216 us 统计格计
+    # RFI：*_sigma 均为稳健标准差 1.4826 × MAD 的倍数；*_bins 均以 393.216 us 统计格计
     rfi_filter: bool               = True
-    rfi_active_sigma: float        = 3.0    # 宽带活跃时间格阈值（高于安静电平的标准差倍数）；活跃格不参与通道均值、entropy 与零 DM 的 CV 统计，数据不屏蔽
+    rfi_active_sigma: float        = 3.0    # 宽带活跃时间格阈值；活跃格不参与通道均值、entropy 与零 DM 的 CV 统计，数据不屏蔽
     rfi_active_smooth_bins: int    = 64     # 判定活跃格前逐格通道中位数的平滑格数（≈ 25 ms）
-    rfi_active_quantile: float     = 0.3    # 活跃格判定的安静电平分位数；宽带脉冲占窗口不超过 1 - 该值时仍能判出
     rfi_entropy_sigma: float       = 13.5   # entropy 偏离中位数（双边）超过该倍数的通道屏蔽；13.5 σ ≈ 20 MAD
     rfi_entropy_max_time_bins: int = 4096   # 慢变尺度 entropy 时间方向压缩到的最多点数；另在不压缩的统计分辨率上再判一次
     rfi_zero_dm_filter: bool       = False  # 零 DM 时间掩码默认关闭：它会切掉宽于色散延迟的真实宽脉冲（如 LPT）
@@ -257,6 +255,7 @@ def validate_config(cfg):
 
     return dm_trials, dm_last_trial, pre_files, post_files
 
+
 def compute_dispersion_margins(fits_file, cfg):
     """gate 用：读取观测参数、自检配置，返回 ``(前向余量文件数, 后向余量文件数)``。"""
 
@@ -428,7 +427,7 @@ void make_coarse_time(const unsigned short* raw_data, float* coarse_time,
 def robust_outliers_gpu(values_gpu, nsigma, floor=0.0, two_sided=False):
     """偏离中位数超过 nsigma 倍稳健标准差（1.4826 × MAD）的点；two_sided 为 False 时只判高于中位数。
 
-    entropy、零 DM 两处阈值统一用这一约定；``floor`` 是稳健标准差的数值下限，保护 MAD 为 0 的常量输入。
+    活跃格、entropy、零 DM 三处阈值统一用这一约定；``floor`` 是稳健标准差的数值下限，保护 MAD 为 0 的常量输入。
     """
 
     deviation = values_gpu - cp.median(values_gpu)
@@ -452,7 +451,7 @@ def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
     RFI 关闭时均为 None。
     """
 
-    input_time      = int(raw_data_gpu.shape[0])
+    input_time      = raw_data_gpu.shape[0]
     coarse_count    = nchan // down_freq_rate
     rfi_time_bins   = -(-input_time // rfi_down_time_rate)
     coarse_time_gpu = cp.empty((rfi_time_bins, coarse_count), dtype=cp.float32)
@@ -468,17 +467,11 @@ def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
     offset           = np.float32(pol_count)
     coarse_time_gpu += offset
     coarse_time_gpu /= coarse_mean_gpu + offset
-    # 宽带活跃时间格：逐格通道中位数平滑 rfi_active_smooth_bins 格后，高于安静电平 rfi_active_sigma 倍标准差。安静电平的均值与
-    # 标准差由 rfi_active_quantile 及其 1/3 两个下侧分位数按正态分布换算，宽带脉冲占窗口不超过 1 - rfi_active_quantile 时
-    # 仍能判出。宽于色散延迟的脉冲（如 LPT）与宽带电平抬升会同时抬高所有通道的方差，使 entropy 的 MAD 阈值失效；活跃格只是
-    # 不参与通道均值、entropy 与零 DM 的 CV 统计，数据本身不屏蔽。阈值不低于 rfi_active_quantile 分位，活跃格不超过
-    # 1 - rfi_active_quantile。
-    level_gpu            = uniform_filter1d(cp.median(coarse_time_gpu, axis=1), cfg.rfi_active_smooth_bins, mode='nearest')
-    quantiles            = (cfg.rfi_active_quantile, cfg.rfi_active_quantile / 3)
-    upper_gpu, lower_gpu = cp.percentile(level_gpu, [100 * q for q in quantiles])
-    z_upper, z_lower     = (NormalDist().inv_cdf(q) for q in quantiles)
-    sigma_gpu            = (upper_gpu - lower_gpu) / (z_upper - z_lower)
-    active_gpu           = level_gpu > upper_gpu + (cfg.rfi_active_sigma - z_upper) * sigma_gpu
+    # 宽带活跃时间格：逐格通道中位数平滑 rfi_active_smooth_bins 格后，高于其中位数 rfi_active_sigma 倍稳健标准差。
+    # 宽于色散延迟的脉冲（如 LPT）与宽带电平抬升会同时抬高所有通道的方差，使 entropy 的 MAD 阈值失效；活跃格只是
+    # 不参与通道均值、entropy 与零 DM 的 CV 统计，数据本身不屏蔽。阈值不低于中位数，活跃格不超过一半。
+    level_gpu        = uniform_filter1d(cp.median(coarse_time_gpu, axis=1), cfg.rfi_active_smooth_bins, mode='nearest')
+    active_gpu       = robust_outliers_gpu(level_gpu, cfg.rfi_active_sigma)
     # 通道均值只在非活跃时间格上求，宽带活跃段（如 LPT 脉冲）不会抬高均值；已归一化矩阵在这些格上的均值即所需缩放。
     quiet_gpu        = coarse_time_gpu[~active_gpu]
     scale_gpu        = quiet_gpu.mean(axis=0, dtype=cp.float64).astype(cp.float32)
@@ -873,8 +866,8 @@ def process_fits_list(fits_list, save_path, model, class_model, cfg, decode_fn,
     os.makedirs(save_path, exist_ok=True)
 
     # ── 2. 窗口几何 ─────────────────────────────────────────────────────────────────────────
-    # 一个搜索 block 跨 files_per_block 个文件，搜索采样数向上补齐到 block_size 的整数倍（短文件的缺口由补齐段
-    # 填充），即 num_slices 个时间切片；输入窗口在 block 前后再加负 / 正 DM 的色散读取余量。
+    # 一个搜索 block 跨 files_per_block 个文件，搜索采样数向上补齐到 block_size 的整数倍，即 num_slices 个时间切片；
+    # 补齐部分取后续文件的真实数据，没有后续数据时为补齐段。输入窗口在 block 前后再加负 / 正 DM 的色散读取余量。
     block_size      = cfg.block_size
     files_per_block = -(-down_time_rate * block_size // file_leng)
     num_slices      = -(-files_per_block * file_leng // (down_time_rate * block_size))
@@ -917,7 +910,6 @@ def process_fits_list(fits_list, save_path, model, class_model, cfg, decode_fn,
         'rfi_filter'               : bool(cfg.rfi_filter),
         'rfi_active_sigma'         : float(cfg.rfi_active_sigma),
         'rfi_active_smooth_bins'   : int(cfg.rfi_active_smooth_bins),
-        'rfi_active_quantile'      : float(cfg.rfi_active_quantile),
         'rfi_entropy_sigma'        : float(cfg.rfi_entropy_sigma),
         'rfi_entropy_max_time_bins': int(cfg.rfi_entropy_max_time_bins),
         'rfi_zero_dm_filter'       : bool(cfg.rfi_zero_dm_filter),

@@ -51,7 +51,7 @@ class ProcessConfig:
     section_num: int                       = 32     # 切分任务的逻辑 section 总数（s-pbsspt.py 读取主配置中的同名字面量）
     down_sampling_rate_list: tuple         = (8,)   # 消色散后的时间下采样倍率，可设多个
     classifier_batch_size: int             = 16     # 每批分类的图像数，控制峰值显存
-    fits_prefetch_workers: int             = 2      # FITS 读取线程数兼预读深度；0 为同步读取
+    fits_prefetch_workers: int             = 2      # FITS 读取线程数兼预读深度；0 为单线程、不预读后续文件
 
 # 2. 路径聚合与 section 分配 ------------------------------------------------------------------
 
@@ -127,8 +127,8 @@ def distribute_file_lists(file_lists, section_num, section, config):
         time_reso      = f[1].header['TBIN']
         nominal_length = f[1].header['NAXIS2'] * f[1].header['NSBLK']
         freq           = f[1].data['DAT_FREQ'][0, :].astype(np.float64)
-    dds_max    = int(4.15 * config.DM * (freq.min()**-2 - freq.max()**-2) * 1e3 / time_reso)
-    post_files = int(np.ceil(dds_max / nominal_length))
+    max_shift  = int(4.15 * config.DM * (freq.min()**-2 - freq.max()**-2) * 1e3 / time_reso)
+    post_files = int(np.ceil(max_shift / nominal_length))
     task_info  = {**info, 'n_search_files': stop - start, 'reference_file_leng': nominal_length}
 
     return [(f'{identifier}_files{start:04d}-{stop - 1:04d}', fits_list[start:stop + post_files], task_info)]
@@ -249,7 +249,7 @@ def preprocess_data(data, exp_cut=5):
 
     # 每张图按时间轴计算频率通道基线，保持训练时的预处理定义。
     data.add_(1)
-    data.div_(data.mean(dim=1, keepdim=True).clamp_min_(1e-8))
+    data.div_(data.mean(dim=1, keepdim=True))
     flat = data.flatten(1)
 
     # 一次批量排序共用两个分位点，避免四次 kthvalue 扫描；保留线性插值定义。
@@ -263,27 +263,21 @@ def preprocess_data(data, exp_cut=5):
         limits.append((lo + (hi - lo) * (position - lower))[:, None, None])
     del ordered
 
-    # 截断后逐图映射到 [0, 1]；常量图通过分母 epsilon 得到全零结果。
-    data.clamp_(limits[0], limits[1])
-    minimum = data.amin(dim=(1, 2), keepdim=True)
-    maximum = data.amax(dim=(1, 2), keepdim=True)
-    data.sub_(minimum).div_(maximum - minimum + 1e-8)
+    # 截断阈值即缩放端点，逐图映射到 [0, 1]；常量图通过分母 epsilon 得到全零结果。
+    lo, hi = limits
+    data.clamp_(lo, hi).sub_(lo).div_(hi - lo + 1e-8)
 
     return data
 
 # 7. 候选可视化与保存 -------------------------------------------------------------------------
 
-def plot_burst(data, filename, block, time_reso, fits_number, block_size, save_path, file_leng, down_sampling_rate, freq,
-               file_start_seconds=None):
-    """上方为全频平均 profile 并标出峰值，下方为时频图；文件名带峰值时刻（s）。"""
+def plot_burst(data, filename, block, time_start, time_reso, save_path, freq):
+    """上方为全频平均 profile 并标出峰值，下方为时频图；文件名带峰值时刻（s）。time_start 为图像起点时刻（s），
+    time_reso 为图像每个时间点的时长（s）。"""
 
-    w, h       = data.shape
-    profile    = np.mean(data, axis=1)
-    peak_idx   = int(np.argmax(profile))
-    time_start = ((fits_number - 1) * file_leng // down_sampling_rate + block * block_size) * time_reso
-    # 短文件使用观测标称文件长度得到绝对起点，避免末文件长度改变 TOA。
-    if file_start_seconds is not None:
-        time_start = file_start_seconds + block * block_size * time_reso
+    w, h      = data.shape
+    profile   = np.mean(data, axis=1)
+    peak_idx  = int(np.argmax(profile))
     peak_time = time_start + peak_idx * time_reso
 
     plt.figure(figsize=(5, 5))
@@ -300,7 +294,7 @@ def plot_burst(data, filename, block, time_reso, fits_number, block_size, save_p
     plt.imshow(data.T, origin='lower', cmap='mako', aspect='auto')
     plt.scatter(peak_idx, 0, color='red', s=100, marker='x')
     plt.yticks(np.linspace(0, h, 6), np.int64(np.linspace(freq.min(), freq.max(), 6)))
-    plt.xticks(np.linspace(0, w, 6), np.round(time_start + np.arange(6) * time_reso * block_size / 5, 2))
+    plt.xticks(np.linspace(0, w, 6), np.round(time_start + np.arange(6) * time_reso * w / 5, 2))
     plt.xlabel('Time (s)')
     plt.ylabel('Frequency (MHz)')
     plt.savefig('{}{}-{:0>4d}-{}.jpg'.format(save_path, filename, block, peak_time), format='jpg', dpi=300, bbox_inches='tight')
@@ -335,13 +329,13 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
     with fits.open(fits_list[0], memmap=True, lazy_load_hdus=True) as f:
         header    = f[1].header
         time_reso = header['TBIN']
-        freq_reso = header['NCHAN']
+        nchan     = header['NCHAN']
         pol_type  = str(header.get('POL_TYPE', '')).strip().upper()
         pol_count = 1 if header['NPOL'] == 1 or pol_type.startswith('IQUV') else 2
         freq      = f[1].data['DAT_FREQ'][0].astype(np.float64)
     # kernel 按 NCHAN / 512 个细通道平均成一个输出通道。
-    if freq_reso % 512:
-        raise ValueError(f'NCHAN={freq_reso} 必须是 512 的整数倍')
+    if nchan % 512:
+        raise ValueError(f'NCHAN={nchan} 必须是 512 的整数倍')
 
     # ── 2. 频率方向与色散时移 ───────────────────────────────────────────────────────────────
     # 频率统一为升序，预计算以最高频为参考的细通道原始采样时移。
@@ -370,23 +364,19 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
             read_end       = min(len(fits_list), int(np.searchsorted(offsets, offsets[i] + needed_samples)))
 
             # 3.2 后台按文件顺序预读主机数组；GPU 上传和计算在主线程的同一 stream 上执行。
-            if config.fits_prefetch_workers:
-                prefetch_stop = min(len(fits_list), read_end + config.fits_prefetch_workers)
-                for path in fits_list[prefetch_next:prefetch_stop]:
-                    prefetch_futures[path] = prefetch_executor.submit(read_fits_data, path)
-                prefetch_next = prefetch_stop
+            prefetch_stop = min(len(fits_list), read_end + config.fits_prefetch_workers)
+            for path in fits_list[prefetch_next:prefetch_stop]:
+                prefetch_futures[path] = prefetch_executor.submit(read_fits_data, path)
+            prefetch_next = prefetch_stop
 
             # 3.3 逐文件上传并填入连续缓冲，消费过的文件立即释放；只缓存与下一输入块重叠的文件，下一输入块一定会用到。
             #     大倍率跨多个 FITS 时，省掉整组原始 GPU 文件与拼接结果同时驻留的显存。
-            raw_data = cp.empty((needed_samples, freq_reso), dtype=cp.uint16)
+            raw_data = cp.empty((needed_samples, nchan), dtype=cp.uint16)
             offset   = 0
             for file_index in range(i, read_end):
                 path = fits_list[file_index]
                 data = file_cache.pop(path, None)
-                if data is None:
-                    host_data = prefetch_futures.pop(path).result() if config.fits_prefetch_workers else read_fits_data(path)
-                    data      = load_fits_file(host_data, reverse_flag)
-                    del host_data
+                if data is None: data = load_fits_file(prefetch_futures.pop(path).result(), reverse_flag)
                 count = min(data.shape[0], needed_samples - offset)
                 raw_data[offset:offset + count] = data[:count]
                 offset += count
@@ -396,13 +386,13 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
             # 3.4 观测结束后用末尾真实采样的统计量生成噪声，补足窗口及色散余量。
             if offset < needed_samples:
                 tail   = raw_data[max(0, offset - 4096):offset].astype(cp.float32)
-                noise  = cp.random.random((needed_samples - offset, freq_reso), dtype=cp.float32)
+                noise  = cp.random.random((needed_samples - offset, nchan), dtype=cp.float32)
                 noise *= tail.std()
                 noise += tail.mean()
                 raw_data[offset:] = cp.clip(noise, 0, 65535).astype(cp.uint16)
                 del tail, noise
 
-            # 3.5 多文件输入块以首文件命名，block 编号从零开始。
+            # 3.5 多文件输入块以首文件命名，block 编号从零开始；起点时刻按标称文件长度换算，末尾短文件不改变 TOA。
             filename           = Path(fits_list[i]).stem
             fits_number        = int(re.search(r'(\d{4})\.fits$', fits_list[i]).group(1))
             file_start_seconds = (fits_number - 1) * file_leng * time_reso
@@ -413,8 +403,8 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
             common_gpu     = cp.empty((common_samples, 512), dtype=cp.float32)
             _DEDISPERSE_KERNEL(((common_gpu.size + 255) // 256,), (256,),
                                (raw_data, shifts_gpu, common_gpu, np.int64(common_samples),
-                                np.int32(freq_reso), np.int32(freq_reso // 512), np.int32(common_rate), np.int32(pol_count)))
-            common_data = torch.utils.dlpack.from_dlpack(common_gpu)
+                                np.int32(nchan), np.int32(nchan // 512), np.int32(common_rate), np.int32(pol_count)))
+            common_data = torch.from_dlpack(common_gpu)
             del raw_data  # 同一 CUDA stream 顺序执行，消色散后即可释放输入缓冲
             # CuPy 和 PyTorch 各自维护内存池；归还闲置的原始数据缓冲，留给模型及同卡进程。
             cp.get_default_memory_pool().free_all_blocks()
@@ -423,6 +413,7 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
             for rate in rates:
                 nblocks    = (real_samples + rate * 512 - 1) // (rate * 512)
                 extra_rate = rate // common_rate
+                image_reso = time_reso * rate  # 该倍率图像每个时间点的时长（s）
 
                 # 各倍率使用独立图像缓冲（extra_rate 为 1 时 mean 同样新分配），后续原位归一化不会修改公共消色散结果。
                 images = common_data[:nblocks * 512 * extra_rate].reshape(nblocks, 512, extra_rate, 512).mean(dim=2)
@@ -446,14 +437,14 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
                             valid_time = min(512, (real_samples - block * rate * 512 + rate - 1) // rate)
                             # 补齐部分禁止成为候选峰值；真实末尾半窗口仍参与检测。
                             if int(candidate.mean(axis=1).argmax()) >= valid_time: continue
-                            score = float(scores[hit].item())
+                            score = scores[hit].item()
                             detected_blocks.append(block)
                             detected_scores.append(score)
 
                             # 保存归一化后的 float32 图像及对应候选图。
                             np.save(os.path.join(save_path_down, f'{filename}-{block:04d}.npy'), candidate)
-                            plot_burst(candidate, filename, block, time_reso * rate, fits_number, 512,
-                                       save_path_down + os.sep, file_leng, rate, freq, file_start_seconds)
+                            plot_burst(candidate, filename, block, file_start_seconds + block * 512 * image_reso, image_reso,
+                                       save_path_down + os.sep, freq)
                     del batch, scores
 
                 print(f'{rate:04d} Detected blocks: {detected_blocks} Score: {detected_scores}')
@@ -477,7 +468,7 @@ if __name__ == '__main__':
         # 支持多个倍率，例如 [4, 8, 16, 32]；公共数据按最大公约数复用。
         down_sampling_rate_list = np.array([8]),
         classifier_batch_size   = 32,  # 每批分类的图像数，控制峰值显存
-        fits_prefetch_workers   = 2,   # FITS 读取线程数兼预读深度；0 为同步读取
+        fits_prefetch_workers   = 2,   # FITS 读取线程数兼预读深度；0 为单线程、不预读后续文件
     )
 
     # 加载分类模型。
@@ -487,13 +478,19 @@ if __name__ == '__main__':
 
     # 观测路径与输出位置。
     # data_path 可以是任意层级的目录：数据根、source、date，或直接含 FITS 的目录。
-    data_path   = '/path/to/fast_observation/source/date/'  # 非 None 时覆盖 data_paths
-    data_paths  = [data_path]
-    save_base   = '/path/to/drafts_search_output/'
-    beam_filter = 'M01'                                     # 'M01' / 'M02' / ... / 'all' / None
+    data_path       = '/path/to/fast_observation/source/date/'  # 非 None 时覆盖 data_paths
+    data_paths      = [data_path]
+    data_paths_file = None                                      # 可设为逐行记录观测目录的清单；data_path=None 时读取
+    save_base       = '/path/to/drafts_search_output/'
+    output_source   = None                                      # 可设统一的输出源名，用于合并同一源的目录别名
+    beam_filter     = 'M01'                                     # 'M01' / 'M02' / ... / 'all' / None
 
     # 多目标时设 data_path=None，并在 data_paths 中列出各观测路径。
     if data_path is not None: data_paths = [data_path]
+    elif data_paths_file is not None:
+        data_paths = [line.strip() for line in Path(data_paths_file).read_text(encoding='utf-8').splitlines()
+                      if line.strip() and not line.lstrip().startswith('#')]
+        if not data_paths: raise ValueError(f'No data paths found in {data_paths_file}')
 
     # 收集任务。
     print(f'Organizing file lists from {data_paths}')
@@ -510,9 +507,10 @@ if __name__ == '__main__':
         print(f"\n{'=' * 60}\nProcessing: {identifier}\nFiles: {len(fits_list)}\n{'=' * 60}")
 
         # save_base 可以是公共输出根目录，也可以已经包含 source；避免重复追加同名目录。
-        save_root = Path(save_base)
-        if save_root.name != info['source']: save_root = save_root / info['source']
-        save_path = str(save_root / 'CalData' / info['date'] / info['beam']) + os.sep
+        save_root   = Path(save_base)
+        source_name = output_source or info['source']
+        if save_root.name != source_name: save_root = save_root / source_name
+        save_path   = str(save_root / 'CalData' / info['date'] / info['beam']) + os.sep
 
         try:
             process_fits_list(fits_list, model, config, save_path, n_search_files=info.get('n_search_files'),
