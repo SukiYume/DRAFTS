@@ -99,7 +99,6 @@ def main() -> None:
     config = search.ProcessConfig(
         DM                      = args.dm,
         prob                    = args.probability,
-        block_size              = 512,
         section_num             = args.section_num,
         down_sampling_rate_list = downsample_rates,
     )
@@ -145,6 +144,7 @@ def main() -> None:
         config,
         str(output) + os.sep,
         n_search_files=info.get("n_search_files"),
+        reference_file_leng=info.get("reference_file_leng"),
     )
     print(f"Successfully processed {identifier}", flush=True)
 

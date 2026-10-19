@@ -1,1377 +1,1084 @@
 # fmt: off
-"""两阶段搜索核心（原始时间/频率分辨率 GPU 消色散）。
+"""两阶段单脉冲搜索核心：原始时间/频率分辨率 GPU 消色散 + CenterNet 检测 + binary 分类。
 
-数据流（全 GPU 流水线）：
-    CPU                          ：FITS 读盘并合并前两个偏振；不做时间/频率下采样
-    CPU → GPU                    ：uint16 原始时间 × 原始频率数据
-    GPU                          ：细频率通道消色散，再融合完成时间与 NCHAN→512 频率平均
-    GPU 常驻                    ：下采样后的 dm_time，零拷贝桥接为 torch tensor
-    GPU 完成                    ：reshape / normalize / 中心检测 / binary cutout / 分类
-    CPU 仅用于                  ：FITS 读盘、候选元数据与可视化保存（仅检测命中时）
-
-检测模型与中心点解码函数均由 caller（gate.py）传入。``decode_fn`` 接受
-``(raw_pred, conf_thr)``，并为每张图返回 ``(scores_np, centers_xy_np)``。
-CenterNet 的亚像素中心坐标会一直保留到 DM 和 TOA 换算，避免过早取整损失精度。
-
-binary 分类器使用 :mod:`binary_model.build_binary_model`（与训练侧 ``binary_classification/`` 同步）。
+每个搜索 block 的数据流：
+  1. 读盘：输入窗口 = 负 DM 余量 + 搜索 block + 正 DM 余量；后台线程只读原始整数（2-bit 保持打包），
+     滑动缓存让重叠文件只读一次盘，并预读后续文件
+  2. 上传：原始整数上传后在 GPU 上解包并按 NPOL/POL_TYPE 合成 uint16 总强度；与上一 block 重叠的文件在
+     显存内前移复用，只上传新文件
+  3. RFI：在 393.216 us × 512 coarse channel 统计矩阵上求通道均值、entropy 频率掩码与零 DM 时间掩码（步骤见
+     ``rfi_channel_mask_gpu`` / ``rfi_zero_dm_mask_gpu``）；坏文件与观测首尾的补齐段不参与统计，内容按通道
+     从本窗口干净的真实采样中随机抽取
+  4. 消色散：应用均值与掩码后求每个起点的 R 采样窗口和，按细通道整数时移累加，直接输出检测图时间
+     分辨率的全带 / 低半带 / 高半带三幅 DM-time
+  5. 检测：DM 方向每 2 个 trial 平均成 512×512 检测图，分位数归一化后送 CenterNet；decode_fn 由 caller
+     传入，对每张图返回 ``(scores_np, centers_xy_np)``，亚像素中心一直保留到 DM 与 TOA 换算
+  6. 分类：候选按起点与逐通道时移去重后生成消色散时频 cutout，binary 分类器对原始切片与 RFI 掩码切片
+     分别判定，两次都通过才保存 JPG / NPY / manifest
 
 性能设计：
-  1. FITS 缓存保存 uint16 偏振和，主机内存与 H2D 流量仅为 float32 的一半
-  2. tiled transpose kernel 在 GPU 上直接生成 (freq, time) 布局
-  3. 相邻 32 个 DM 同块计算，利用其相近时移复用只读缓存数据
-  4. 原位时间前缀和让每个输出只需两次读取即可完成时间平均
-  5. shift_base 与原始数据缓冲常驻显存，候选切片直接读取显存
-  6. binary cutout 用单个 kernel 融合细通道消色散、时间平均和频率平均
-  7. CuPy ↔ PyTorch 零拷贝桥接；归一化使用 ``torch.kthvalue``
-  8. 用已上传 GPU 的当前搜索块生成轻量 512-channel RFI 掩码；每个坏 coarse
-     channel 对应的一组细通道不参与 DM-time 求和
-  9. 前缀和按 prefix_channel_chunk 个细通道分块，块间复用缓冲并延续 float32 累加值
-
-默认前缀和缓冲覆盖 512 个细通道。原始数据和三幅 DM-time 输出保留完整精度；
-显存需求由输入窗口、DM trial 数、前缀和分块大小与模型推理 batch 共同决定。
+  * 原始数据、时移表与窗口和缓冲常驻显存；CuPy ↔ PyTorch 经 DLPack 零拷贝
+  * 窗口和按 (freq, r, q) 存放：消色散每个输出、每个细通道只读一次，同一 warp 读取相邻地址；
+    直接累加窗口和，没有前缀和大数相减的 float32 抵消误差
+  * 时移预先拆成 (s // R, s % R)，消色散 hot loop 内没有整数除法
+  * 窗口和按 prefix_channel_chunk 个细通道分块，缓冲在块间复用，消色散在块间延续 float32 累加
+  * binary cutout 用一个 kernel 完成整批候选的消色散、时间与频率平均
 """
 
-import json
-import os
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
-from dataclasses import dataclass
-
-import cupy as cp
-import cv2
-import matplotlib.pyplot as plt
+import os, json
 import numpy as np
-import seaborn as sns
-import torch
+import cupy as cp
 from astropy.io import fits
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from cupyx.scipy.ndimage import uniform_filter1d
 
+import cv2
+import seaborn as sns
+import matplotlib.pyplot as plt
 cv2.setNumThreads(4)
-plt.style.use("default")
-_BURST_CMAP = sns.color_palette("mako", as_cmap=True)
+plt.style.use('default')
+_BURST_CMAP = sns.color_palette('mako', as_cmap=True)
 
-device       = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-reverse_freq = False
+import torch
+# gate 通过 core.device 选择模型设备。
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
+# 1. 常量与配置 -------------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 1. 配置
-# ---------------------------------------------------------------------------
+# 检测图 DM 轴 512 像素、每像素平均 2 个 trial，即每张图 1024 个 DM trial。
+DM_TRIALS_PER_CHUNK    = 1024
+# 搜索时间分辨率 = SEARCH_TIME_UNIT_US × time_factor；RFI 统计时间分辨率固定。
+SEARCH_TIME_UNIT_US    = 49.152
+RFI_TIME_RESOLUTION_US = 393.216
+# 色散延迟 Δt (s) = DISPERSION_CONSTANT × DM × (f_lo^-2 - f_hi^-2)，频率以 MHz 计。
+DISPERSION_CONSTANT    = 4.15e3
+# 读取失败时整个文件以补齐段替代的异常类型。
+_FITS_ERRORS           = (OSError, ValueError, KeyError, IndexError, TypeError)
 
 
 @dataclass
 class ProcessConfig:
-    """搜索配置。
+    """搜索配置。DM 为物理单位 pc cm^-3，搜索区间 ``[dm_min, dm_min + dm_range)``；
+    trial 数 dm_range / dm_step 必须是 1024 的整数倍（每张检测图 1024 个 trial）。"""
 
-    DM 参数全部使用物理单位 pc cm^-3，搜索区间为
-    ``[dm_min, dm_min + dm_range)``。
-    每张 512x512 检测图固定包含 1024 个 DM trial（每个像素平均 2 个
-    trial），因此物理 DM 宽度由 ``1024 * dm_step`` 自动派生。
+    # DM 网格与检测
+    dm_min: float                  = 0.0
+    dm_range: float                = 4096.0
+    dm_step: float                 = 1.0
+    dm_threshold: float            = 50.0   # 只保留 DM 高于该值的候选
+    block_size: int                = 8192   # 每张检测图的搜索采样数（512 的整数倍）
+    det_prob: float                = 0.45   # CenterNet 置信度阈值
+    section_num: int               = 5      # gate 切分任务用，core 不读取
+    time_factor: float             = 8.0    # 搜索时间分辨率 = 49.152 us × time_factor
+    # binary 分类
+    class_block_size: int          = 512    # cutout 的搜索采样数
+    class_threshold: float         = 0.5    # 原始与掩码切片的正类概率都须严格大于该值
+    classifier_batch_size: int     = 64
+    # 性能
+    prefix_channel_chunk: int      = 512    # 每轮窗口和覆盖的细通道数
+    fits_prefetch_workers: int     = 2      # FITS 读取线程数兼预读深度；1 为串行
+    # RFI：*_sigma 均为稳健标准差 1.4826 × MAD 的倍数；*_bins 均以 393.216 us 统计格计
+    rfi_filter: bool               = True
+    rfi_active_sigma: float        = 3.0    # 宽带活跃时间格阈值；活跃格不参与通道均值与 entropy 统计，数据不屏蔽
+    rfi_active_smooth_bins: int    = 64     # 判定活跃格前逐格通道中位数的平滑格数（≈ 25 ms）
+    rfi_entropy_sigma: float       = 13.5   # entropy 偏离中位数（双边）超过该倍数的通道屏蔽；13.5 σ ≈ 20 MAD
+    rfi_entropy_max_time_bins: int = 4096   # 慢变尺度 entropy 时间方向压缩到的最多点数；另在不压缩的统计分辨率上再判一次
+    rfi_zero_dm_filter: bool       = True
+    rfi_zero_dm_sigma: float       = 8.0    # 零 DM 平均高于中位数的倍数
+    rfi_zero_dm_cv_sigma: float    = 3.0    # 单个好通道高于 1 + 该倍数 × CV 记为占用
+    rfi_zero_dm_occupancy: float   = 0.03   # 零 DM 判坏还要求占用的好通道达到该占比
+    rfi_zero_dm_dilate_bins: int   = 1      # 零 DM 坏时间格向两侧各扩的格数
+    # 输出
+    save_npy: bool                 = True
+    save_plot: bool                = True
+    save_manifest: bool            = True
+    manifest_name: str             = 'candidate_manifest.jsonl'
+    verbose: bool                  = False
+
+# 2. 观测参数与 FITS 读取 --------------------------------------------------------------------
+
+# 观测参数（模块级全局量），由 read_obs_params 按首个 FITS 头写入：
+#   freq               (NCHAN,) float32 升序频率 (MHz)；reverse_freq 为 True 时解码翻转频率轴
+#   nchan              细通道数 NCHAN；down_freq_rate = NCHAN / 512，即每个 coarse channel 的细通道数
+#   time_reso          采样时间 TBIN (s)；file_leng 为单个 FITS 的采样数
+#   down_time_rate     搜索时间分辨率（49.152 us × time_factor）对应的原始采样数
+#   rfi_down_time_rate RFI 统计时间分辨率（393.216 us）对应的原始采样数
+#   nbits / pol_count  采样位数；合成总强度时相加的偏振数（1 或 2）
+freq = nchan = time_reso = file_leng = down_freq_rate = down_time_rate = rfi_down_time_rate = None
+nbits = pol_count = reverse_freq = None
+
+
+def raw_sample_count(target_us, label):
+    """目标时间分辨率对应的原始采样数，必须是 TBIN 的正整数倍。"""
+
+    ratio = target_us / 1e6 / time_reso
+    count = round(ratio)
+    if count < 1 or not np.isclose(ratio, count, rtol=0.0, atol=1e-6):
+        raise ValueError(f'{label} {target_us:g} us 必须是 TBIN={time_reso:g} s 的正整数倍；当前比值为 {ratio:g}')
+
+    return count
+
+
+def read_obs_params(file_name, time_factor):
+    """读取 FITS 头并写入观测参数全局量（见上方说明）；pol_count 与 read_fits_data 的偏振合成规则相同。"""
+
+    global freq, nchan, time_reso, file_leng, down_freq_rate, down_time_rate
+    global rfi_down_time_rate, nbits, pol_count, reverse_freq
+    with fits.open(file_name) as f:
+        primary, subint  = f[0].header, f[1].header
+        obs_freq, obs_bw = primary['OBSFREQ'], primary['OBSBW']
+        time_reso, nchan = subint['TBIN'], subint['NCHAN']
+        nbits, npol      = subint['NBITS'], subint['NPOL']
+        file_leng        = subint['NAXIS2'] * subint['NSBLK']
+        pol_type         = str(subint.get('POL_TYPE', '')).strip().upper()
+    if nbits not in (2, 8):
+        raise ValueError(f'NBITS={nbits} 不受支持，只支持 2 或 8')
+    if nchan < 512 or nchan % 512:
+        raise ValueError(f'NCHAN={nchan} 必须是 512 的正整数倍')
+
+    bandwidth          = abs(obs_bw)
+    pol_count          = 1 if npol == 1 or pol_type.startswith('IQUV') else 2
+    reverse_freq       = obs_bw < 0
+    freq               = obs_freq - bandwidth / 2 + np.arange(nchan, dtype=np.float32) * bandwidth / nchan
+    down_freq_rate     = nchan // 512
+    down_time_rate     = raw_sample_count(SEARCH_TIME_UNIT_US * time_factor, f'搜索时间分辨率（time_factor={time_factor:g}）')
+    rfi_down_time_rate = raw_sample_count(RFI_TIME_RESOLUTION_US, 'RFI 统计时间分辨率')
+
+
+def read_fits_data(file_name):
+    """后台线程只读原始整数、不解码，返回 ``(raw, layout)`` 交给 load_fits_file 上传。
+
+    raw 为按 FITS 行排列的 uint8：8-bit 只保留合成总强度要用的前 pol_count 路偏振，2-bit 保持整行打包。
+    总强度按 NPOL/POL_TYPE 合成：单偏振或 Stokes（IQUV，I 在第 0 路）取第 0 路，其余（AABB、AABBCRCI 等）
+    取前两路自相关之和。
     """
 
-    dm_min: float                = 0.0
-    dm_range: float              = 4096.0
-    dm_step: float               = 1.0
-    dm_threshold: float          = 50.0
-    block_size: int              = 8192
-    det_prob: float              = 0.45
-    section_num: int             = 5
-    time_factor: float           = 8.0
-    class_block_size: int        = 512
-    class_threshold: float       = 0.5
-    classifier_batch_size: int   = 64
-    # 每轮前缀和覆盖的细通道数；缓冲在频率块间复用。
-    prefix_channel_chunk: int    = 512
+    with fits.open(file_name, memmap=True, lazy_load_hdus=True) as f:
+        h                  = f[1].header
+        nrows, nsblk       = h['NAXIS2'], h['NSBLK']
+        npol, nchan, nbits = h['NPOL'], h['NCHAN'], h['NBITS']
+        pol_type           = str(h.get('POL_TYPE', '')).strip().upper()
+        pol_count          = 1 if npol == 1 or pol_type.startswith('IQUV') else 2
+        if nbits == 8:
+            # 先选偏振再拷贝，省掉其余偏振的主机副本与上传。
+            raw  = np.ascontiguousarray(f[1].data['DATA'].reshape(nrows, nsblk, npol, nchan)[:, :, :pol_count])
+            npol = pol_count
+        elif nbits == 2:
+            raw = np.ascontiguousarray(f[1].data['DATA'].reshape(nrows, -1))
+        else:
+            raise ValueError(f'NBITS={nbits} 不受支持，只支持 2 或 8')
+    layout = dict(samples=nrows * nsblk, nsblk=nsblk, npol=npol, nchan=nchan, nbits=nbits, pol_count=pol_count)
 
-    # 同时控制 FITS 读取线程数和后续文件的预读深度；设为 1 时串行读取。
-    fits_prefetch_workers: int   = 2
-
-    rfi_filter: bool             = True
-    rfi_level_ratio: float       = 0.05
-    rfi_cv_ratio: float          = 3.0
-    rfi_zero_dm_filter: bool     = True
-    rfi_zero_dm_sigma: float     = 8.0
-    rfi_zero_dm_occupancy: float = 0.03
-
-    save_npy: bool               = True
-    save_plot: bool              = True
-    save_manifest: bool          = True
-    manifest_name: str           = "candidate_manifest.jsonl"
-    verbose: bool                = False
+    return raw.reshape(nrows, -1), layout
 
 
-# Detector 输入的 DM 轴为 512 像素，每个像素平均 2 个 DM trial。
-DM_TRIALS_PER_CHUNK = 1024
-# 搜索时间分辨率为 49.152 us * time_factor；RFI 统计固定为 393.216 us。
-SEARCH_TIME_UNIT_US    = 49.152
-RFI_TIME_RESOLUTION_US = 393.216
+# 每个线程输出一个 (时间, 频率) 的 uint16 总强度：前 pol_count 路偏振相加，频率翻转同时完成。8-bit 每字节一个采样；
+# 2-bit 每字节 4 个采样、高位在前。按 FITS 行定位，行尾的字节对齐填充不会被读到。
+_UNPACK_KERNEL = cp.RawKernel(r"""
+extern "C" __global__
+void unpack_fits(const unsigned char* raw, unsigned short* out, long long count, long long row_bytes,
+                 int nsblk, int npol, int nchan, int nbits, int pol_count, int reverse) {
+    long long index = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    long long t = index / nchan;
+    int f = index % nchan;
+    if (reverse) f = nchan - 1 - f;
+    const unsigned char* row = raw + (t / nsblk) * row_bytes;
+    long long k = (t % nsblk) * npol * nchan + f;
+    unsigned int value = 0;
+    for (int p = 0; p < pol_count; ++p, k += nchan)
+        value += nbits == 8 ? row[k] : (row[k >> 2] >> (6 - 2 * (k & 3))) & 3;
+    out[index] = (unsigned short)value;
+}
+""", 'unpack_fits')
 
+
+def load_fits_file(host_data, reverse, out=None):
+    """上传 read_fits_data 读出的原始整数，在 GPU 上解码成 (采样数, NCHAN) uint16 总强度；reverse 为 True 时翻转频率轴。
+
+    结果写入 out（连续的 uint16 显存，None 时新分配）并返回。
+    """
+
+    raw, layout = host_data
+    out         = cp.empty((layout['samples'], layout['nchan']), dtype=cp.uint16) if out is None else out
+    _UNPACK_KERNEL(((out.size + 255) // 256,), (256,),
+                   (cp.asarray(raw), out, np.int64(out.size), np.int64(raw.shape[1]), np.int32(layout['nsblk']),
+                    np.int32(layout['npol']), np.int32(layout['nchan']), np.int32(layout['nbits']),
+                    np.int32(layout['pol_count']), np.int32(reverse)))
+
+    return out
+
+
+def get_fits_start_mjd(file_name):
+    """由 PSRFITS 主头的 STT_IMJD / STT_SMJD / STT_OFFS 计算文件起始 MJD。"""
+
+    with fits.open(file_name, memmap=True, lazy_load_hdus=True) as f:
+        h = f[0].header
+        return h['STT_IMJD'] + (h['STT_SMJD'] + h['STT_OFFS']) / 86400.0
+
+# 3. DM 网格、色散余量与参数自检 ---------------------------------------------------------------
+
+def validate_config(cfg):
+    """观测参数读入后检查 DM 网格、检测图时间轴与采样整除关系，汇总报告全部错误。
+
+    返回 ``(dm_trials, 末 trial DM, 前向余量文件数, 后向余量文件数)``：负 / 正 DM 分别需要向前 / 向后补读的 FITS 文件数，
+    由最低频相对最高频的最大色散延迟换算。
+    """
+
+    errors = []
+    # DM 网格：trial 数 dm_range / dm_step 须是整数，且是每张检测图 trial 数的整数倍。
+    dm_min, dm_range, dm_step = cfg.dm_min, cfg.dm_range, cfg.dm_step
+    dm_trials                 = round(dm_range / dm_step)
+    if not np.isclose(dm_range / dm_step, dm_trials, rtol=0.0, atol=1e-6):
+        errors.append(f'dm_range / dm_step = {dm_range / dm_step:g} 必须是整数')
+    elif dm_trials % DM_TRIALS_PER_CHUNK:
+        chunks      = dm_trials // DM_TRIALS_PER_CHUNK
+        suggestions = ' 或 '.join(f'{n * DM_TRIALS_PER_CHUNK * dm_step:g}' for n in (chunks, chunks + 1) if n > 0)
+        errors.append(f'DM trial 总数 {dm_trials} 必须是 {DM_TRIALS_PER_CHUNK} 的整数倍；保持 dm_step 不变时，可将 dm_range 改为 {suggestions}')
+    # 检测图时间轴 512 像素；单文件采样数须能被时间降采样率整除。
+    if cfg.block_size % 512:
+        errors.append(f'block_size {cfg.block_size} 必须是 512 的整数倍')
+    if file_leng % down_time_rate:
+        errors.append(f'file_leng {file_leng} 必须能被 down_time_rate {down_time_rate} 整除')
+    if cfg.rfi_filter and file_leng % rfi_down_time_rate:
+        errors.append(f'file_leng {file_leng} 必须能被固定 RFI 下采样率 rfi_down_time_rate {rfi_down_time_rate} 整除')
+    if errors:
+        raise ValueError('ProcessConfig 参数自检失败:\n  - ' + '\n  - '.join(errors))
+
+    dm_last_trial  = float(dm_min + (dm_trials - 1) * dm_step)
+    samples_per_dm = DISPERSION_CONSTANT * (freq.min() ** -2 - freq.max() ** -2) / time_reso
+    pre_files      = int(np.ceil(int(max(0.0, -dm_min) * samples_per_dm) / file_leng))
+    post_files     = int(np.ceil(int(max(0.0, dm_last_trial) * samples_per_dm) / file_leng))
+
+    return dm_trials, dm_last_trial, pre_files, post_files
+
+def compute_dispersion_margins(fits_file, cfg):
+    """gate 用：读取观测参数、自检配置，返回 ``(前向余量文件数, 后向余量文件数)``。"""
+
+    read_obs_params(fits_file, cfg.time_factor)
+
+    return validate_config(cfg)[2:]
+
+# 4. 常驻显存缓冲 -----------------------------------------------------------------------------
 
 @dataclass
 class DedispersionCache:
-    """预计算 + 常驻显存的消色散缓存（在多个 block_file 间复用）。
+    """跨 block 复用的常驻显存缓冲。
 
-    输入 data 比输出 dm_time 宽：dm_time_width 是时间后降采样后的 block 输出长度，
-    data_width 是原始时间采样长度，包含色散延迟所需的读取提前量。
+    令 R 为检测图一个时间像素的原始采样数。``window_sum_gpu[ch, r, q]`` 是从原始采样 q R + r 起 R 个
+    归一化采样之和；时移 s 预先拆成 ``(s // R, s % R)``，输出像素 y 的时间窗 [s + y R, s + (y + 1) R)
+    即 ``window_sum_gpu[ch, s % R, s // R + y]``。
     """
 
-    split_pos: int                       # 低频和高频输出的细通道分界
-    shift_base_gpu: cp.ndarray           # (dm_trials, freq_reso) int32
-    shift_unit_raw_cpu: np.ndarray       # (freq_reso,) float32，精确 cutout 复用键
-    shift_unit_raw_gpu: cp.ndarray       # (freq_reso,) float32，每 DM 的原始采样时移
-    dm_time_gpu: cp.ndarray              # (3, dm_trials, dm_time_width) float32
-    raw_data_gpu: cp.ndarray             # (data_width, freq_reso) uint16
-    data_cumsum_gpu: cp.ndarray          # (min(prefix_channel_chunk, freq_reso), data_width) float32
-    dm_time_width: int                   # block 输出的降采样时间长度
-    data_width: int                      # 含色散读取余量的原始时间长度
+    shift_qr_gpu: cp.ndarray    # (dm_trials, NCHAN, 2) int32，含搜索起点偏移的时移 (s // R, s % R)
+    shift_unit_raw: np.ndarray  # (NCHAN,) float32，每单位 DM 的原始采样时移（cutout 用）
+    dm_time_gpu: cp.ndarray     # (3, dm_trials, 输出像素数) float32：全带 / 低半带 / 高半带
+    raw_data_gpu: cp.ndarray    # (窗口采样数, NCHAN) uint16 输入窗口
+    window_sum_gpu: cp.ndarray  # (channel_chunk, R, ceil(窗口采样数 / R)) float32，R 采样窗口和
+    block_sum_gpu: cp.ndarray   # (channel_chunk, ceil(窗口采样数 / R)) float32，各 R 采样块之和
+    resident_parts: list = field(default_factory=list)  # 显存中各分段的 [(来源 key, 采样数)]；key 为 None 不可复用
 
 
-# ---------------------------------------------------------------------------
-# 2. CuPy RawKernel：转置/归一化、消色散、binary cutout
-# ---------------------------------------------------------------------------
-#
-# kernel 布局（参数调整必须重新基准）：
-#   1. data 转置成 (freq, time) → 同 warp 内 shift 连续 → 完美合并访问
-#   2. block 维度 (BLOCK_TIME, BLOCK_DM) = (32, 32)，一个 warp 对应一个 DM
-#   3. 同块相邻 DM 的 shift 只差少量样本，前缀数据可由 L1/L2 大量复用
-#   4. shift_base 保存在全局显存
-#   5. split_pos 切两段循环，消除 hot loop 内分支
-# ---------------------------------------------------------------------------
+def build_dedispersion_cache(dm_trials, n_pixels, rate, window_samples, block_origin, cfg):
+    """预计算逐细通道时移表并分配常驻显存缓冲。
 
-# Kernel sources are kept ASCII-only because some NVRTC builds reject non-ASCII comments.
-_PREPARE_KERNEL = cp.RawKernel(
-    r"""
-#define TILE 32
+    Args:
+        dm_trials      : DM trial 数。
+        n_pixels       : 每个 block 的输出像素数（每 512 像素对应一个 block_size）。
+        rate           : 每个输出像素的原始采样数 R = down_time_rate × block_size / 512。
+        window_samples : 输入窗口的原始采样数，含负/正 DM 两侧的读取余量。
+        block_origin   : 搜索 block 起点在输入窗口中的原始采样位置。
+    """
+
+    # 以最高频为参考的色散时移；保留原始采样精度，时间平均在频率对齐之后由 kernel 完成。
+    freq_inv2      = np.float32(1.0) / np.square(freq)
+    shift_unit_raw = np.float32(DISPERSION_CONSTANT / time_reso) * (freq_inv2 - freq_inv2[-1])
+    dm_values      = np.arange(dm_trials, dtype=np.float32) * cfg.dm_step + cfg.dm_min
+    shift          = np.trunc(dm_values[:, None] * shift_unit_raw).astype(np.int32) + np.int32(block_origin)
+    shift_q        = shift // rate
+    channel_chunk  = min(cfg.prefix_channel_chunk, nchan)
+    q_len          = -(-window_samples // rate)
+
+    return DedispersionCache(
+        shift_qr_gpu   = cp.asarray(np.stack((shift_q, shift - shift_q * rate), axis=-1)),
+        shift_unit_raw = shift_unit_raw,
+        dm_time_gpu    = cp.empty((3, dm_trials, n_pixels), dtype=cp.float32),
+        raw_data_gpu   = cp.empty((window_samples, nchan), dtype=cp.uint16),
+        window_sum_gpu = cp.empty((channel_chunk, rate, q_len), dtype=cp.float32),
+        block_sum_gpu  = cp.empty((channel_chunk, q_len), dtype=cp.float32),
+    )
+
+# 5. 输入窗口：上传与补齐 -----------------------------------------------------------------------
+
+def part_length(part):
+    """输入分段的采样数：文件分段为 read_fits_data 的 ``(raw, layout)``，补齐段本身就是长度。"""
+
+    return part[1]['samples'] if isinstance(part, tuple) else int(part)
+
+
+def upload_window(window, dd_cache):
+    """把输入窗口 ``[(来源 key, 文件原始整数或补齐段长度), ...]`` 解码写入 raw_data_gpu，返回补齐段 [(start, stop)]
+    （内容稍后由 fill_padding_gpu 生成）。
+
+    上一窗口末尾若干分段与本窗口开头相同（key 相同且非 None）时在显存内前移复用，只上传、解码其余文件分段。
+    """
+
+    layout       = [(key if isinstance(part, tuple) else None, part_length(part)) for key, part in window]
+    previous     = dd_cache.resident_parts
+    reuse, shift = 0, 0
+    for start in range(len(previous)):
+        tail = previous[start:]
+        if tail == layout[:len(tail)] and all(key is not None for key, _ in tail):
+            reuse, shift = len(tail), sum(length for _, length in previous[:start])
+            break
+    if shift:
+        # 目标区间在源区间之前；每次最多复制 shift 个采样，保证源与目标不重叠。
+        reuse_len = sum(length for _, length in layout[:reuse])
+        for begin in range(0, reuse_len, shift):
+            end = min(begin + shift, reuse_len)
+            dd_cache.raw_data_gpu[begin:end] = dd_cache.raw_data_gpu[shift + begin:shift + end]
+
+    offset, padding = 0, []
+    for index, ((_, part), (_, length)) in enumerate(zip(window, layout)):
+        if not isinstance(part, tuple):
+            padding.append((offset, offset + length))
+        elif index >= reuse:
+            load_fits_file(part, reverse_freq, dd_cache.raw_data_gpu[offset:offset + length])
+        offset += length
+    dd_cache.resident_parts = layout
+
+    return padding
+
+
+# Kernel 源码只用 ASCII：部分 NVRTC 版本不接受非 ASCII 注释。
+# 补齐段填充：每个采样用 splitmix64(seed, 行, 通道) 生成随机数，取同一通道、随机一个源行的真实采样；
+# 没有源行时退回 [0, uniform_high) 均匀整数。补齐段与源行不重叠，可在同一缓冲内原位读写。
+_FILL_PADDING_KERNEL = cp.RawKernel(r"""
 extern "C" __global__
-void prepare_data(const unsigned short* raw_data,
-                  const float* coarse_mean,
-                  const unsigned char* rfi_bad_coarse,
-                  const unsigned char* rfi_bad_time,
-                  float* data_out,
-                  int time_size, int freq_size, int freq_start, int freq_count,
-                  int rfi_down_time_rate, int down_freq_rate) {
-    __shared__ float tile[TILE][TILE];
-
-    int f_in = freq_start + blockIdx.y * TILE + threadIdx.x;
-    int time_base = blockIdx.x * TILE;
-
-    for (int j = threadIdx.y; j < TILE; j += blockDim.y) {
-        int t = time_base + j;
-        if (f_in < freq_start + freq_count && t < time_size) {
-            float denom = coarse_mean[f_in / down_freq_rate] + 1.0e-8f;
-            tile[j][threadIdx.x] = rfi_bad_coarse[f_in / down_freq_rate]
-                ? 0.0f : (rfi_bad_time[t / rfi_down_time_rate]
-                    ? 1.0f : (float)raw_data[
-                        (size_t)t * (size_t)freq_size + (size_t)f_in
-                    ] / denom);
-        } else {
-            tile[j][threadIdx.x] = 0.0f;
-        }
-    }
-    __syncthreads();
-
-    int t_out = time_base + threadIdx.x;
-    for (int j = threadIdx.y; j < TILE; j += blockDim.y) {
-        int f_out = blockIdx.y * TILE + j;
-        if (f_out < freq_count && t_out < time_size) {
-            data_out[
-                (size_t)f_out * (size_t)time_size + (size_t)t_out
-            ] = tile[threadIdx.x][j];
-        }
+void fill_padding(unsigned short* raw_data, const int* source_rows, int n_source,
+                  int uniform_high, int row_begin, int row_end, int freq_size,
+                  unsigned long long seed) {
+    int f = blockIdx.x * blockDim.x + threadIdx.x;
+    if (f >= freq_size) return;
+    for (int t = row_begin + blockIdx.y; t < row_end; t += gridDim.y) {
+        unsigned long long z = seed + ((unsigned long long)t * freq_size + f + 1) * 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        unsigned long long u = (z ^ (z >> 31)) >> 32;
+        raw_data[(size_t)t * freq_size + f] = n_source > 0
+            ? raw_data[(size_t)source_rows[(u * (unsigned long long)n_source) >> 32] * freq_size + f]
+            : (unsigned short)((u * (unsigned long long)uniform_high) >> 32);
     }
 }
-""",
-    "prepare_data",
-)
+""", 'fill_padding')
 
 
-_DE_DISP_KERNEL = cp.RawKernel(
-    r"""
+def fill_padding_gpu(raw_data_gpu, padding, source_bins_gpu, seed):
+    """补齐段的每个采样独立地取同一通道、``source_bins_gpu`` 选中的 RFI 时间格内随机时刻的真实采样；
+    一个时间格都没选中时退回均匀整数噪声。"""
+
+    bins         = cp.flatnonzero(source_bins_gpu).astype(cp.int32)
+    source_rows  = (bins[:, None] * rfi_down_time_rate + cp.arange(rfi_down_time_rate, dtype=cp.int32)).ravel()
+    source_rows  = source_rows[source_rows < raw_data_gpu.shape[0]]
+    uniform_high = (2 ** nbits - 1) * pol_count + 1
+    for start, stop in padding:
+        _FILL_PADDING_KERNEL(((nchan + 255) // 256, min(stop - start, 65535)), (256,),
+                             (raw_data_gpu, source_rows, source_rows.size, uniform_high, start, stop, nchan, np.uint64(seed)))
+
+# 6. RFI 统计 ---------------------------------------------------------------------------------
+
+@dataclass
+class RFIMask:
+    """单个输入窗口的 RFI 统计，DM-time 与 binary cutout 共用。"""
+
+    coarse_mean_gpu: cp.ndarray  # (512,) float32，真实数据上的 coarse channel 均值（原始单位；RFI 开启时只取非活跃时间格）
+    bad_channel_gpu: cp.ndarray  # (512,) bool，entropy 频率掩码
+    bad_time_gpu: cp.ndarray     # (ceil(窗口采样数 / rfi_down_time_rate),) bool，零 DM 时间掩码
+
+
+# 393.216 us × 512 coarse channel 统计矩阵：每个线程对一个 (时间格, coarse channel) 求原始采样均值。
+_COARSE_TIME_KERNEL = cp.RawKernel(r"""
 extern "C" __global__
-void de_disp(float* dm_time,
-             const float* data_cumsum,
-             const int*   shift_base,
-             int freq_size, int split_pos, int dm_size,
-             int freq_start, int freq_count,
-             int dm_time_size,
-             int data_time_size,
-             int down_time_rate,
-             int down_freq_rate) {
+void make_coarse_time(const unsigned short* raw_data, float* coarse_time,
+                      int output_time_size, int input_time_size, int freq_size,
+                      int rfi_down_time_rate, int down_freq_rate) {
+    int coarse_freq_size = freq_size / down_freq_rate;
+    int pos              = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= output_time_size * coarse_freq_size) return;
 
+    int y        = pos / coarse_freq_size;
+    int coarse_f = pos - y * coarse_freq_size;
+    int t0       = y * rfi_down_time_rate;
+    int count    = min(rfi_down_time_rate, input_time_size - t0);
+    float value  = 0.0f;
+    for (int dt = 0; dt < count; dt++) {
+        const unsigned short* row = raw_data + (size_t)(t0 + dt) * (size_t)freq_size + (size_t)(coarse_f * down_freq_rate);
+        for (int df = 0; df < down_freq_rate; df++) value += (float)row[df];
+    }
+    coarse_time[pos] = value / (float)(count * down_freq_rate);
+}
+""", 'make_coarse_time')
+
+
+def robust_outliers_gpu(values_gpu, nsigma, floor=0.0, two_sided=False):
+    """偏离中位数超过 nsigma 倍稳健标准差（1.4826 × MAD）的点；two_sided 为 False 时只判高于中位数。
+
+    活跃格、entropy、零 DM 三处阈值统一用这一约定；``floor`` 是稳健标准差的数值下限，保护 MAD 为 0 的常量输入。
+    """
+
+    deviation = values_gpu - cp.median(values_gpu)
+    sigma     = cp.maximum(np.float32(1.4826) * cp.median(cp.abs(deviation)), floor)
+
+    return (cp.abs(deviation) if two_sided else deviation) > nsigma * sigma
+
+
+# entropy 所需的两个逐通道和 sum(e^-x) 与 sum(x e^-x)；双精度累加，不生成中间矩阵。
+_SOFTMIN_WEIGHT_SUM = cp.ReductionKernel('T x', 'float64 out', 'exp(-(double)x)', 'a + b', 'out = a', '0', 'softmin_weight_sum')
+_SOFTMIN_MOMENT_SUM = cp.ReductionKernel('T x', 'float64 out', '(double)x * exp(-(double)x)', 'a + b', 'out = a', '0', 'softmin_moment_sum')
+
+
+def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
+    """频率通道掩码：在 393.216 us × 512 coarse channel 统计矩阵上求通道均值 → 单偏振量级 +1 后除以均值 → 排除宽带活跃
+    时间格后重求通道均值 → 两种时间尺度的 entropy 判坏。
+
+    ``valid_bins_gpu`` 为 False 的时间格（补齐段）不参与统计，None 表示全部有效。返回
+    ``(coarse_mean_gpu, bad_channel_gpu, normalized_gpu)``：通道均值为原始单位（RFI 开启时只取非活跃时间格）；
+    normalized_gpu 是归一化到通道均值 1 的有效时间格统计矩阵，供零 DM 判定，RFI 关闭时为 None。
+    """
+
+    input_time      = int(raw_data_gpu.shape[0])
+    coarse_count    = nchan // down_freq_rate
+    rfi_time_bins   = -(-input_time // rfi_down_time_rate)
+    coarse_time_gpu = cp.empty((rfi_time_bins, coarse_count), dtype=cp.float32)
+    _COARSE_TIME_KERNEL(((rfi_time_bins * coarse_count + 255) // 256,), (256,),
+                        (raw_data_gpu, coarse_time_gpu, rfi_time_bins, input_time, nchan, rfi_down_time_rate, down_freq_rate))
+    if valid_bins_gpu is not None: coarse_time_gpu = coarse_time_gpu[valid_bins_gpu]
+    coarse_mean_gpu = coarse_time_gpu.mean(axis=0)
+    bad_channel_gpu = cp.zeros(coarse_count, dtype=cp.bool_)
+    if not cfg.rfi_filter: return coarse_mean_gpu, bad_channel_gpu, None
+
+    # 与消色散输入相同的带通归一化 (x + p) / (通道均值 + p)，p = pol_count：总强度是 p 路偏振之和，即在单偏振量级上
+    # 全局 +1，与 binary 预处理一致，避免通道均值接近 0 时被放大。
+    offset           = np.float32(pol_count)
+    coarse_time_gpu += offset
+    coarse_time_gpu /= coarse_mean_gpu + offset
+    # 宽带活跃时间格：逐格通道中位数平滑 rfi_active_smooth_bins 格后，高于其中位数 rfi_active_sigma 倍稳健标准差。
+    # 宽于色散延迟的脉冲（如 LPT）与宽带电平抬升会同时抬高所有通道的方差，使 entropy 的 MAD 阈值失效；活跃格只是
+    # 不参与通道均值与 entropy 统计，数据本身不屏蔽。阈值不低于中位数，活跃格不超过一半。
+    level_gpu        = uniform_filter1d(cp.median(coarse_time_gpu, axis=1), cfg.rfi_active_smooth_bins, mode='nearest')
+    active_gpu       = robust_outliers_gpu(level_gpu, cfg.rfi_active_sigma)
+    # 通道均值改在非活跃时间格上求，宽带活跃段（如 LPT 脉冲）不再抬高均值；已归一化矩阵在这些格上的均值即所需缩放。
+    quiet_gpu        = coarse_time_gpu[~active_gpu]
+    scale_gpu        = quiet_gpu.mean(axis=0, dtype=cp.float64).astype(cp.float32)
+    quiet_gpu       /= scale_gpu
+    coarse_time_gpu /= scale_gpu
+    coarse_mean_gpu  = (coarse_mean_gpu + offset) * scale_gpu - offset
+
+    # entropy：非活跃时间格上逐通道求 softmax(-x) 的香农熵 log Σe^-x + Σx e^-x / Σe^-x，偏离中位数（双边）超过
+    # rfi_entropy_sigma 倍稳健标准差即判坏。两种时间尺度各判一次、任一判坏即屏蔽：慢变尺度先在时间方向平均压缩到最多
+    # rfi_entropy_max_time_bins 个点，抓缓慢漂移的窄带线；不压缩的 393.216 us 尺度抓毫秒周期的脉冲雷达，压缩会把它平均掉。
+    # 输入已归一化到通道均值约 1 且恒为正，e^-x 不溢出、其和不下溢，不必先减通道最小值；双精度累加保护接近 log N 的熵差。
+    factor      = -(-quiet_gpu.shape[0] // cfg.rfi_entropy_max_time_bins)
+    time_scales = [quiet_gpu]
+    if factor > 1:
+        count = quiet_gpu.shape[0] // factor
+        time_scales.append(quiet_gpu[:count * factor].reshape(count, factor, -1).mean(axis=1, dtype=cp.float64))
+    for values_gpu in time_scales:
+        weight_sum       = _SOFTMIN_WEIGHT_SUM(values_gpu, axis=0)
+        entropy          = cp.log(weight_sum) + _SOFTMIN_MOMENT_SUM(values_gpu, axis=0) / weight_sum
+        bad_channel_gpu |= robust_outliers_gpu(entropy, cfg.rfi_entropy_sigma, floor=1.0e-7, two_sided=True)
+    if cfg.verbose:
+        print(f'[RFI] masked {int(cp.count_nonzero(bad_channel_gpu).get())}/{coarse_count} coarse channels; '
+              f'{int(cp.count_nonzero(active_gpu).get())}/{active_gpu.size} active bins excluded from channel statistics')
+
+    return coarse_mean_gpu, bad_channel_gpu, coarse_time_gpu
+
+
+def rfi_zero_dm_mask_gpu(normalized_gpu, bad_channel_gpu, valid_bins_gpu, rfi_time_bins, cfg):
+    """零 DM 时间掩码：好通道的零 DM 平均高于中位数 rfi_zero_dm_sigma 倍稳健标准差，且高于 1 + rfi_zero_dm_cv_sigma × CV
+    的好通道占比达到 rfi_zero_dm_occupancy 的时间格判坏。
+
+    判定只在有效时间格上做，放回长 rfi_time_bins 的完整时间轴后向两侧各扩 rfi_zero_dm_dilate_bins 格，紧邻坏时间格的
+    补齐段格也会因此被标上（消色散时取归一化均值 1）。``normalized_gpu`` 会被原位改写（坏通道置零）；为 None（RFI 关闭）时不判。
+    """
+
+    bad_time_gpu = cp.zeros(rfi_time_bins, dtype=cp.bool_)
+    if normalized_gpu is None or not cfg.rfi_zero_dm_filter: return bad_time_gpu
+    good_gpu         = ~bad_channel_gpu
+    # 好通道全坏时分母取 1：此时零 DM 序列全为 0、占比为 0，两个判据都不成立，不会误标。
+    good_count_gpu   = cp.maximum(cp.count_nonzero(good_gpu), 1).astype(cp.float32)
+    # 输入已按非活跃时间格的通道均值归一化，标准差即 (x + pol_count) 的 CV。
+    reference_cv_gpu = cp.nan_to_num(cp.nanmedian(cp.where(good_gpu, normalized_gpu.std(axis=0), cp.nan)), nan=0.0)
+    normalized_gpu[:, bad_channel_gpu] = np.float32(0.0)
+    zero_dm_gpu      = normalized_gpu.sum(axis=1) / good_count_gpu
+    occupied_gpu     = normalized_gpu > np.float32(1.0) + np.float32(cfg.rfi_zero_dm_cv_sigma) * reference_cv_gpu
+    occupancy_gpu    = cp.count_nonzero(occupied_gpu, axis=1) / good_count_gpu
+    bad_time_gpu[slice(None) if valid_bins_gpu is None else valid_bins_gpu] = (
+        robust_outliers_gpu(zero_dm_gpu, cfg.rfi_zero_dm_sigma, floor=1.0e-4)
+        & (occupancy_gpu >= np.float32(cfg.rfi_zero_dm_occupancy)))
+    flagged_gpu = bad_time_gpu.copy()
+    for shift in range(1, cfg.rfi_zero_dm_dilate_bins + 1):
+        bad_time_gpu[shift:]  |= flagged_gpu[:-shift]
+        bad_time_gpu[:-shift] |= flagged_gpu[shift:]
+    if cfg.verbose:
+        bad_time_count = int(cp.count_nonzero(bad_time_gpu).get())
+        rfi_bin_us     = time_reso * rfi_down_time_rate * 1e6
+        print(f'[RFI] masked {bad_time_count}/{rfi_time_bins} zero-DM bins '
+              f'({bad_time_count * rfi_bin_us / 1e3:.3f} ms; {rfi_bin_us:.3f} us/bin)')
+
+    return bad_time_gpu
+
+# 7. 消色散 -----------------------------------------------------------------------------------
+
+# 窗口和（R = rate）：一个线程块处理 32 个细通道 × 32 个相邻的 R 采样块 q0..q0+31。第 r 步读入每块第 r 个
+# 采样组成 32×32 tile（第二遍多读块 q0+32），应用 RFI 掩码与带通归一化后经 shared memory 转置，使每个 warp
+# 负责一个通道、lane j 负责块 q0+j。第一遍 (write_out=0) 写出块和 B[q]；第二遍写出窗口和
+#   out[ch][r][q] = sum(x[qR + r, (q+1)R + r)) = (B[q] - S_q(r)) + S_{q+1}(r)，S_q(r) 为块 q 前 r 个采样之和。
+# 带通归一化与 RFI 统计相同，为 (x + offset) / (通道均值 + offset)，offset = pol_count；坏通道取 0、坏时间取归一化均值 1；窗口超出数据末尾的位置不写。
+_WINDOW_SUM_KERNEL = cp.RawKernel(r"""
+#define TILE 32
+extern "C" __global__
+void window_sum(const unsigned short* raw_data, const float* coarse_mean, float offset,
+                const unsigned char* rfi_bad_coarse, const unsigned char* rfi_bad_time,
+                float* block_sum, float* window_out,
+                int time_size, int freq_size, int freq_start, int freq_count,
+                int rfi_down_time_rate, int down_freq_rate,
+                int rate, int q_len, int write_out) {
+    __shared__ float tile[TILE + 1][TILE + 1];
+
+    // Load phase: threadIdx.x = channel, threadIdx.y = block row.
+    int load_ch      = blockIdx.y * TILE + threadIdx.x;
+    int f_in         = freq_start + load_ch;
+    bool load_ok     = load_ch < freq_count;
+    int coarse_f     = f_in / down_freq_rate;
+    float denom      = load_ok ? coarse_mean[coarse_f] + offset : 1.0f;
+    bool bad_channel = load_ok && rfi_bad_coarse[coarse_f];
+
+    // Scan phase: warp threadIdx.y = channel, lane = block q0 + lane.
+    int lane     = threadIdx.x;
+    int scan_ch  = blockIdx.y * TILE + threadIdx.y;
+    bool scan_ok = scan_ch < freq_count;
+    int q        = blockIdx.x * TILE + lane;
+    size_t ch_q  = (size_t)scan_ch * (size_t)q_len;
+    float total  = (write_out && scan_ok && q < q_len) ? block_sum[ch_q + q] : 0.0f;
+    float* out   = window_out + ch_q * (size_t)rate;
+    float s      = 0.0f;  // S_q(r)
+    float s_next = 0.0f;  // S_{q0+32}(r), tracked by lane 31
+    int rows     = write_out ? TILE + 1 : TILE;
+
+    for (int r = 0; r < rate; r++) {
+        for (int row = threadIdx.y; row < rows; row += TILE) {
+            int t   = (blockIdx.x * TILE + row) * rate + r;
+            float v = 0.0f;
+            if (load_ok && t < time_size)
+                v = bad_channel ? 0.0f : (rfi_bad_time[t / rfi_down_time_rate]
+                    ? 1.0f : ((float)raw_data[(size_t)t * (size_t)freq_size + (size_t)f_in] + offset) / denom);
+            tile[row][threadIdx.x] = v;
+        }
+        __syncthreads();
+        if (write_out) {
+            float next = __shfl_down_sync(0xffffffff, s, 1);
+            if (lane == TILE - 1) {
+                next    = s_next;
+                s_next += tile[TILE][threadIdx.y];
+            }
+            if (scan_ok && (q + 1) * rate + r <= time_size)
+                out[(size_t)r * (size_t)q_len + q] = (total - s) + next;
+        }
+        s += tile[lane][threadIdx.y];
+        __syncthreads();
+    }
+    if (!write_out && scan_ok && q < q_len) block_sum[ch_q + q] = s;
+}
+""", 'window_sum')
+
+# 消色散：线程块 (32 时间, 32 DM)，一个 warp 对应一个 DM、32 个相邻输出像素，读取窗口和的相邻地址。
+# 每次 launch 累加一个细通道块，结果在 dm_time 中跨 launch 延续；低半带在 split_pos 处截取，
+# 高半带 = 全带 - 低半带。split_pos 把通道循环切成两段，hot loop 内无分支。
+_DEDISPERSE_KERNEL = cp.RawKernel(r"""
+extern "C" __global__
+void dedisperse(float* dm_time, const float* window_sum, const int2* shift_qr,
+                int freq_size, int split_pos, int dm_size, int freq_start, int freq_count,
+                int dm_time_size, int data_time_size, int rate, int q_len, int down_freq_rate) {
     int y = blockIdx.x * blockDim.x + threadIdx.x;
     int x = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= dm_size || y >= dm_time_size) return;
 
-    int base = x * dm_time_size + y;
-    int freq_end = freq_start + freq_count;
-    int low_end = min(split_pos + 1, freq_end);
-    // Continue the original channel-by-channel accumulation across launches.
-    float td_i = freq_start == 0 ? 0.0f : dm_time[base];
-    float td_mid = freq_start <= split_pos ? 0.0f : dm_time[dm_size * dm_time_size + base];
-    int   data_stride = data_time_size;
-    int   y_raw = y * down_time_rate;
-    float inv_rate = 1.0f / (float)(down_time_rate * down_freq_rate);
-    const int* shift_row = shift_base + (size_t)x * (size_t)freq_size;
+    int base              = x * dm_time_size + y;
+    int freq_end          = freq_start + freq_count;
+    int low_end           = min(split_pos + 1, freq_end);
+    float td_i            = freq_start == 0 ? 0.0f : dm_time[base];
+    float td_mid          = freq_start <= split_pos ? 0.0f : dm_time[dm_size * dm_time_size + base];
+    float inv_rate        = 1.0f / (float)(rate * down_freq_rate);
+    size_t channel_stride = (size_t)rate * (size_t)q_len;
+    const int2* shift_row = shift_qr + (size_t)x * (size_t)freq_size;
+    const float* channel  = window_sum;
 
-    for (int idx = freq_start; idx < low_end; idx++) {
-        int t0 = shift_row[idx] + y_raw;
-        int t1 = t0 + down_time_rate - 1;
-        if (t0 >= 0 && t1 < data_time_size) {
-            const float* row = data_cumsum
-                + (size_t)(idx - freq_start) * (size_t)data_stride;
-            float value = row[t1];
-            if (t0 > 0) value -= row[t0 - 1];
-            td_i += value * inv_rate;
-        }
+    // Window [q * rate + r, (q + 1) * rate + r) of channel idx is window_sum[idx][r][q].
+    for (int idx = freq_start; idx < low_end; idx++, channel += channel_stride) {
+        int2 s = shift_row[idx];
+        int q  = s.x + y;
+        if (q >= 0 && (q + 1) * rate + s.y <= data_time_size)
+            td_i += channel[(size_t)s.y * (size_t)q_len + q] * inv_rate;
     }
     if (freq_start <= split_pos) td_mid = td_i;
-
-    for (int idx = max(split_pos + 1, freq_start); idx < freq_end; idx++) {
-        int t0 = shift_row[idx] + y_raw;
-        int t1 = t0 + down_time_rate - 1;
-        if (t0 >= 0 && t1 < data_time_size) {
-            const float* row = data_cumsum
-                + (size_t)(idx - freq_start) * (size_t)data_stride;
-            float value = row[t1];
-            if (t0 > 0) value -= row[t0 - 1];
-            td_i += value * inv_rate;
-        }
+    for (int idx = max(split_pos + 1, freq_start); idx < freq_end; idx++, channel += channel_stride) {
+        int2 s = shift_row[idx];
+        int q  = s.x + y;
+        if (q >= 0 && (q + 1) * rate + s.y <= data_time_size)
+            td_i += channel[(size_t)s.y * (size_t)q_len + q] * inv_rate;
     }
 
     // Commit each half-band output once, when its contributing channels finish.
-    if (freq_start <= split_pos && freq_end > split_pos)
-        dm_time[1 * dm_size * dm_time_size + base] = td_mid;
-    if (freq_end == freq_size)
-        dm_time[2 * dm_size * dm_time_size + base] = td_i - td_mid;
-    dm_time[0 * dm_size * dm_time_size + base] = td_i;
+    if (freq_start <= split_pos && freq_end > split_pos) dm_time[dm_size * dm_time_size + base] = td_mid;
+    if (freq_end == freq_size) dm_time[2 * dm_size * dm_time_size + base] = td_i - td_mid;
+    dm_time[base] = td_i;
 }
-""",
-    "de_disp",
-)
+""", 'dedisperse')
 
 
-_CUTOUT_KERNEL = cp.RawKernel(
-    r"""
+def d_dm_time_g(window, dd_cache, cfg, noise_seed):
+    """上传输入窗口、统计 RFI、填充补齐段，再在原始分辨率消色散，返回 ``(dm_time_gpu, RFIMask)``。
+
+    Args:
+        window     : ``[(来源 key, 分段), ...]``；分段为 read_fits_data 返回的 ``(raw, layout)``，或表示补齐段长度的整数。
+                     key 为 FITS 路径时跨 block 复用显存数据，None 表示不可复用。
+        noise_seed : 补齐段随机抽样的种子。
+    """
+
+    input_time = sum(part_length(part) for _, part in window)
+    if input_time != dd_cache.raw_data_gpu.shape[0]:
+        raise ValueError(f'data input_time {input_time} must equal cache window width {dd_cache.raw_data_gpu.shape[0]}')
+    padding = upload_window(window, dd_cache)
+
+    # RFI 只统计真实数据：接触补齐段的时间格无效；窗口内完全没有真实数据时先用均匀噪声填满，再整体参与统计。
+    rfi_time_bins  = -(-input_time // rfi_down_time_rate)
+    valid_bins_gpu = None
+    if padding:
+        valid_bins = np.ones(rfi_time_bins, dtype=bool)
+        for start, stop in padding:
+            valid_bins[start // rfi_down_time_rate:-(-stop // rfi_down_time_rate)] = False
+        valid_bins_gpu = cp.asarray(valid_bins)
+        if not valid_bins.any():
+            fill_padding_gpu(dd_cache.raw_data_gpu, padding, valid_bins_gpu, noise_seed)
+            valid_bins_gpu = None
+    coarse_mean_gpu, bad_channel_gpu, normalized_gpu = rfi_channel_mask_gpu(dd_cache.raw_data_gpu, valid_bins_gpu, cfg)
+    bad_time_gpu = rfi_zero_dm_mask_gpu(normalized_gpu, bad_channel_gpu, valid_bins_gpu, rfi_time_bins, cfg)
+    rfi_mask     = RFIMask(coarse_mean_gpu, bad_channel_gpu, bad_time_gpu)
+    # 补齐段从未被零 DM 判坏的真实时间格中抽样，电平、带通、方差和量化分布与真实数据一致。
+    if valid_bins_gpu is not None:
+        fill_padding_gpu(dd_cache.raw_data_gpu, padding, valid_bins_gpu & ~rfi_mask.bad_time_gpu, noise_seed)
+
+    # 逐细通道块：窗口和两遍（块和 → 窗口和），再按时移累加到三幅 DM-time。
+    # 低/高半带按原始频带中点二分，例如 4096 通道、1000–1500 MHz 即 [1000, 1250) 与 [1250, 1500) MHz。
+    dm_time_gpu, window_sum_gpu = dd_cache.dm_time_gpu, dd_cache.window_sum_gpu
+    dm_trials, n_pixels         = dm_time_gpu.shape[1:]
+    channel_chunk, rate, q_len  = window_sum_gpu.shape
+    split_pos                   = nchan // 2 - 1
+    dedisp_grid                 = ((n_pixels + 31) // 32, (dm_trials + 31) // 32)
+    window_args                 = (dd_cache.raw_data_gpu, rfi_mask.coarse_mean_gpu, np.float32(pol_count),
+                                   rfi_mask.bad_channel_gpu, rfi_mask.bad_time_gpu, dd_cache.block_sum_gpu, window_sum_gpu)
+    for freq_start in range(0, nchan, channel_chunk):
+        freq_count    = min(channel_chunk, nchan - freq_start)
+        window_grid   = ((q_len + 31) // 32, (freq_count + 31) // 32)
+        window_params = (input_time, nchan, freq_start, freq_count, rfi_down_time_rate, down_freq_rate, rate, q_len)
+        _WINDOW_SUM_KERNEL(window_grid, (32, 32), (*window_args, *window_params, 0))
+        _WINDOW_SUM_KERNEL(window_grid, (32, 32), (*window_args, *window_params, 1))
+        _DEDISPERSE_KERNEL(dedisp_grid, (32, 32), (dm_time_gpu, window_sum_gpu, dd_cache.shift_qr_gpu, nchan, split_pos, dm_trials,
+                                                   freq_start, freq_count, n_pixels, input_time, rate, q_len, down_freq_rate))
+
+    return dm_time_gpu, rfi_mask
+
+# 8. 检测图归一化 -----------------------------------------------------------------------------
+
+def normalize_batch_gpu(data, low=0.01, high=0.995):
+    """逐图按 low/high 分位截断，并原位线性缩放到 [0, 1]（截断阈值即缩放端点）。"""
+
+    flat = data.reshape(data.shape[0], -1)
+    lo   = flat.kthvalue(round(flat.shape[1] * low), dim=1).values[:, None, None]
+    hi   = flat.kthvalue(round(flat.shape[1] * high), dim=1).values[:, None, None]
+    data.clamp_(lo, hi).sub_(lo).div_(hi - lo + 1e-8)
+
+# 9. binary 分类 ------------------------------------------------------------------------------
+
+# binary cutout：grid.y 为 batch 内序号，每个线程输出一个 (时间, coarse channel) 像素，对 down_freq_rate 个细通道
+# 各自按整数时移取 down_time_rate 个原始采样求平均；apply_rfi 时坏通道/坏时间采样以 coarse channel 均值代替，
+# 归一化后成为中性背景。raw_scale = 1 / 相加的偏振数，使输出为单偏振量级。
+_CUTOUT_KERNEL = cp.RawKernel(r"""
 extern "C" __global__
-void make_cutout(float* output,
-                 const unsigned short* raw_data,
-                 const int* shifts,
-                 int data_time_size, int freq_size, int start_raw,
-                 int output_time_size, int down_time_rate,
-                 int down_freq_rate, float raw_scale) {
-    int pos = blockIdx.x * blockDim.x + threadIdx.x;
+void make_cutout(float* output, const unsigned short* raw_data, const int* shifts, const int* start_raw,
+                 const float* coarse_mean, const unsigned char* rfi_bad_coarse, const unsigned char* rfi_bad_time,
+                 int apply_rfi, int data_time_size, int freq_size, int output_time_size,
+                 int down_time_rate, int down_freq_rate, int rfi_down_time_rate, float raw_scale) {
+    int b                = blockIdx.y;
+    int pos              = blockIdx.x * blockDim.x + threadIdx.x;
     int output_freq_size = freq_size / down_freq_rate;
-    int total = output_time_size * output_freq_size;
+    int total            = output_time_size * output_freq_size;
     if (pos >= total) return;
 
-    int y = pos / output_freq_size;
-    int coarse_f = pos - y * output_freq_size;
-    int fine_f0 = coarse_f * down_freq_rate;
-    float value = 0.0f;
-
-    for (int df = 0; df < down_freq_rate; df++) {
-        int f = fine_f0 + df;
-        int t0 = start_raw + y * down_time_rate + shifts[f];
-        for (int dt = 0; dt < down_time_rate; dt++) {
-            int t = t0 + dt;
+    int y                = pos / output_freq_size;
+    int coarse_f         = pos - y * output_freq_size;
+    float fill           = coarse_mean[coarse_f];
+    bool bad_channel     = apply_rfi && rfi_bad_coarse[coarse_f];
+    const int* shift_row = shifts + (size_t)b * (size_t)freq_size;
+    int t_base           = start_raw[b] + y * down_time_rate;
+    float value          = 0.0f;
+    for (int f = coarse_f * down_freq_rate; f < (coarse_f + 1) * down_freq_rate; f++) {
+        int t0 = t_base + shift_row[f];
+        for (int t = t0; t < t0 + down_time_rate; t++) {
             if ((unsigned)t < (unsigned)data_time_size) {
-                value += (float)raw_data[
-                    (size_t)t * (size_t)freq_size + (size_t)f
-                ];
+                bool masked = bad_channel || (apply_rfi && rfi_bad_time[t / rfi_down_time_rate]);
+                value += masked ? fill : (float)raw_data[(size_t)t * (size_t)freq_size + (size_t)f];
             }
         }
     }
-    output[pos] = value * raw_scale / (float)(down_time_rate * down_freq_rate);
+    output[(size_t)b * (size_t)total + pos] = value * raw_scale / (float)(down_time_rate * down_freq_rate);
 }
-""",
-    "make_cutout",
-)
+""", 'make_cutout')
 
 
-_COARSE_TIME_KERNEL = cp.RawKernel(
-    r"""
-extern "C" __global__
-void make_coarse_time(const unsigned short* raw_data,
-                      float* coarse_time,
-                      int output_time_size, int freq_size,
-                      int rfi_down_time_rate, int down_freq_rate) {
-    int coarse_freq_size = freq_size / down_freq_rate;
-    int pos = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = output_time_size * coarse_freq_size;
-    if (pos >= total) return;
-
-    int y = pos / coarse_freq_size;
-    int coarse_f = pos - y * coarse_freq_size;
-    int t0 = y * rfi_down_time_rate;
-    int f0 = coarse_f * down_freq_rate;
-    float value = 0.0f;
-    for (int dt = 0; dt < rfi_down_time_rate; dt++) {
-        const unsigned short* row = raw_data
-            + (size_t)(t0 + dt) * (size_t)freq_size + (size_t)f0;
-        for (int df = 0; df < down_freq_rate; df++) {
-            value += (float)row[df];
-        }
-    }
-    coarse_time[pos] = value / (float)(rfi_down_time_rate * down_freq_rate);
-}
-""",
-    "make_coarse_time",
-)
-
-
-# ---------------------------------------------------------------------------
-# 3. FITS 读取 + 观测参数
-# ---------------------------------------------------------------------------
-
-
-def load_fits_file(file_name):
-    """读取常规 FITS；只合并前两个偏振，保留原始时间和频率采样。"""
-    with fits.open(file_name, memmap=True, lazy_load_hdus=True) as f:
-        h   = f[1].header
-        arr = f[1].data["DATA"].reshape(h["NAXIS2"] * h["NSBLK"], h["NPOL"], h["NCHAN"])
-        if reverse_freq:
-            arr = arr[:, :, ::-1]
-        data = arr[:, 0, :].astype(np.uint16)
-        np.add(data, arr[:, 1, :], out=data, casting="unsafe")
-    return np.ascontiguousarray(data)
-
-
-def load_2bit_fits_file(file_name):
-    """读取 2-bit FITS；保留原始时间和频率采样。"""
-    with fits.open(file_name) as f:
-        h    = f[1].header
-        data = f[1].data["DATA"]
-    data = np.unpackbits(data.reshape(h["NAXIS2"], -1), axis=1).reshape(
-        h["NAXIS2"], -1, 2
-    )
-    data = data[..., 0] << 1 | data[..., 1]
-    data = data.reshape(h["NAXIS2"] * h["NSBLK"], h["NCHAN"])
-    if reverse_freq:
-        data = data[:, ::-1]
-    return np.ascontiguousarray(data, dtype=np.uint16)
-
-
-def get_obparams(file_name, time_factor=8.0):
-    """读 fits 头并写入模块级全局变量（freq, freq_reso, time_reso, file_leng,
-    down_freq_rate, down_time_rate, rfi_down_time_rate, nbits）。"""
-    global freq, freq_reso, time_reso, file_leng, down_freq_rate, down_time_rate
-    global rfi_down_time_rate, nbits, reverse_freq
-    with fits.open(file_name) as f:
-        time_reso = f[1].header["TBIN"]
-        freq_reso = f[1].header["NCHAN"]
-        file_leng = f[1].header["NAXIS2"] * f[1].header["NSBLK"]
-        obs_freq  = f[0].header["OBSFREQ"]
-        obs_bw    = f[0].header["OBSBW"]
-        nbits     = f[1].header["NBITS"]
-    if freq_reso < 512 or freq_reso % 512 != 0:
-        raise ValueError(f"NCHAN={freq_reso} 必须是 512 的正整数倍")
-    if not np.isfinite(time_factor) or time_factor <= 0:
-        raise ValueError(f"time_factor={time_factor} 必须是有限正数")
-
-    obs_bw_abs = abs(float(obs_bw))
-    if not np.isfinite(obs_bw_abs) or obs_bw_abs == 0.0:
-        raise ValueError(f"OBSBW={obs_bw!r} 必须是有限非零数值")
-    reverse_freq = obs_bw < 0
-    freq = obs_freq - obs_bw_abs / 2 + (
-        np.arange(freq_reso, dtype=np.float32) * obs_bw_abs / freq_reso
-    )
-    # 每个输出 coarse channel 聚合的原始细通道数；FITS 读取保持原始频率分辨率。
-    down_freq_rate = freq_reso // 512
-    time_ratio     = (SEARCH_TIME_UNIT_US * time_factor / 1e6) / time_reso
-    down_time_rate = int(round(time_ratio))
-    if down_time_rate < 1 or not np.isclose(time_ratio, down_time_rate, rtol=0.0, atol=1e-6):
-        raise ValueError(
-            f"目标时间分辨率 {SEARCH_TIME_UNIT_US:g} us * time_factor={time_factor:g} 必须是 "
-            f"TBIN={time_reso:g} s 的正整数倍；当前比值为 {time_ratio:g}"
-        )
-    rfi_time_ratio     = (RFI_TIME_RESOLUTION_US / 1e6) / time_reso
-    rfi_down_time_rate = int(round(rfi_time_ratio))
-    if rfi_down_time_rate < 1 or not np.isclose(
-        rfi_time_ratio, rfi_down_time_rate, rtol=0.0, atol=1e-6
-    ):
-        raise ValueError(
-            f"RFI 固定时间分辨率 {RFI_TIME_RESOLUTION_US:g} us 必须是 "
-            f"TBIN={time_reso:g} s 的正整数倍；当前比值为 {rfi_time_ratio:g}"
-        )
-
-
-def get_fits_start_mjd(file_name):
-    """Return FITS start MJD from PSRFITS primary-header timing fields."""
-    with fits.open(file_name, memmap=True, lazy_load_hdus=True) as f:
-        h = f[0].header
-        return (
-            float(h["STT_IMJD"])
-            + (float(h["STT_SMJD"]) + float(h["STT_OFFS"])) / 86400.0
-        )
-
-
-def _dm_grid_geometry(process_config):
-    """校验物理 DM 网格，返回 ``(trial 数, 首 trial, 末 trial)``。"""
-    if (
-        not np.isfinite(process_config.dm_min)
-        or not np.isfinite(process_config.dm_range)
-        or not np.isfinite(process_config.dm_step)
-    ):
-        raise ValueError("dm_min、dm_range 和 dm_step 必须是有限数值")
-    if process_config.dm_range <= 0:
-        raise ValueError(f"dm_range {process_config.dm_range} 必须大于 0")
-    if process_config.dm_step <= 0:
-        raise ValueError(f"dm_step {process_config.dm_step} 必须大于 0")
-
-    dm_trials_float = process_config.dm_range / process_config.dm_step
-    dm_trials       = int(round(dm_trials_float))
-    if not np.isclose(dm_trials_float, dm_trials, rtol=0.0, atol=1e-6):
-        raise ValueError(f"dm_range / dm_step = {dm_trials_float}，必须是整数")
-    return (
-        dm_trials,
-        float(process_config.dm_min),
-        float(process_config.dm_min + (dm_trials - 1) * process_config.dm_step),
-    )
-
-
-def _dispersion_file_margins(dm_first_trial, dm_last_trial):
-    """返回负、正 DM 分别需要向前/向后补读的 FITS 文件数。
-
-    最低频相对最高频的最大正/负延迟（时间降采样前的样本数）换算成文件数。
-    依赖 :func:`get_obparams` 已设置的全局量 ``freq`` / ``time_reso`` / ``file_leng``。
-    """
-    samples_per_dm = 4.15 * (freq.min() ** -2 - freq.max() ** -2) * 1e3 / time_reso
-    pre_samples    = int(max(0.0, -dm_first_trial) * samples_per_dm)
-    post_samples   = int(max(0.0, dm_last_trial) * samples_per_dm)
-    return int(np.ceil(pre_samples / file_leng)), int(np.ceil(post_samples / file_leng))
-
-
-def compute_dispersion_margins(fits_file, process_config):
-    """读取观测参数后返回 ``(前向文件数, 后向文件数)``。"""
-    get_obparams(fits_file, process_config.time_factor)
-    _, dm_first_trial, dm_last_trial = _dm_grid_geometry(process_config)
-    return _dispersion_file_margins(dm_first_trial, dm_last_trial)
-
-
-def _validate_config(process_config, block_size, down_file_leng):
-    """集中校验所有整除 / 配置约束，未通过则一次性列出全部错误并 raise。
-
-    依赖 :func:`get_obparams` 已设置的全局量 ``file_leng`` / ``down_time_rate`` /
-    ``rfi_down_time_rate`` / ``freq_reso`` / ``down_freq_rate``。
-    """
-    errors         = []
-    dm_trials      = 0
-    dm_first_trial = dm_last_trial = 0.0
-    try:
-        dm_trials, dm_first_trial, dm_last_trial = _dm_grid_geometry(process_config)
-    except ValueError as exc:
-        errors.append(str(exc))
-
-    if dm_trials > 0 and dm_trials % DM_TRIALS_PER_CHUNK != 0:
-        lower_chunks    = dm_trials // DM_TRIALS_PER_CHUNK
-        upper_chunks    = lower_chunks + 1
-        suggested_range = []
-        if lower_chunks > 0:
-            suggested_range.append(
-                lower_chunks * DM_TRIALS_PER_CHUNK * process_config.dm_step
-            )
-        suggested_range.append(
-            upper_chunks * DM_TRIALS_PER_CHUNK * process_config.dm_step
-        )
-        suggestions = " 或 ".join(f"{value:g}" for value in suggested_range)
-        errors.append(
-            f"DM trial 总数 {dm_trials} 必须是 {DM_TRIALS_PER_CHUNK} 的整数倍；"
-            f"保持 dm_step 不变时，可将 dm_range 改为 {suggestions}"
-        )
-    if block_size <= 0 or block_size % 512 != 0:
-        errors.append(f"block_size {block_size} 必须是 512 的整数倍")
-    if file_leng % down_time_rate != 0:
-        errors.append(
-            f"file_leng {file_leng} 必须能被 down_time_rate {down_time_rate} 整除"
-        )
-    if process_config.rfi_filter and file_leng % rfi_down_time_rate != 0:
-        errors.append(
-            f"file_leng {file_leng} 必须能被固定 RFI 下采样率 "
-            f"rfi_down_time_rate {rfi_down_time_rate} 整除"
-        )
-    if freq_reso // down_freq_rate != 512:
-        errors.append(
-            f"freq_reso/down_freq_rate 必须得到 512，当前为 "
-            f"{freq_reso}/{down_freq_rate}"
-        )
-    if process_config.classifier_batch_size <= 0:
-        errors.append(
-            f"classifier_batch_size {process_config.classifier_batch_size} 必须大于 0"
-        )
-    if (
-        isinstance(process_config.prefix_channel_chunk, bool)
-        or not isinstance(process_config.prefix_channel_chunk, (int, np.integer))
-        or process_config.prefix_channel_chunk <= 0
-    ):
-        errors.append("prefix_channel_chunk 必须是正整数")
-    if process_config.class_block_size <= 0:
-        errors.append(f"class_block_size {process_config.class_block_size} 必须大于 0")
-    if (
-        isinstance(process_config.fits_prefetch_workers, bool)
-        or not isinstance(process_config.fits_prefetch_workers, (int, np.integer))
-        or process_config.fits_prefetch_workers <= 0
-    ):
-        errors.append(
-            f"fits_prefetch_workers {process_config.fits_prefetch_workers!r} 必须是正整数"
-        )
-    if not 0.0 <= process_config.det_prob <= 1.0:
-        errors.append(f"det_prob {process_config.det_prob} 必须在 [0, 1] 内")
-    if not 0.0 <= process_config.class_threshold <= 1.0:
-        errors.append(
-            f"class_threshold {process_config.class_threshold} 必须在 [0, 1] 内"
-        )
-    if process_config.rfi_filter:
-        if not 0.0 < process_config.rfi_level_ratio < 1.0:
-            errors.append(
-                f"rfi_level_ratio {process_config.rfi_level_ratio} 必须在 (0, 1) 内"
-            )
-        if process_config.rfi_cv_ratio <= 1.0:
-            errors.append(f"rfi_cv_ratio {process_config.rfi_cv_ratio} 必须大于 1")
-        if process_config.rfi_zero_dm_filter:
-            if process_config.rfi_zero_dm_sigma <= 0.0:
-                errors.append(
-                    f"rfi_zero_dm_sigma {process_config.rfi_zero_dm_sigma} 必须大于 0"
-                )
-            if not 0.0 < process_config.rfi_zero_dm_occupancy < 1.0:
-                errors.append(
-                    "rfi_zero_dm_occupancy "
-                    f"{process_config.rfi_zero_dm_occupancy} 必须在 (0, 1) 内"
-                )
-    if down_file_leng % block_size != 0:
-        errors.append(
-            f"down_file_leng {down_file_leng} 必须能被 block_size {block_size} 整除"
-            f"（否则每个 block 尾部 {down_file_leng % block_size} 个样本不会被检索）"
-        )
-    if errors:
-        raise ValueError(
-            "process_fits_list 参数自检失败:\n  - " + "\n  - ".join(errors)
-        )
-    return dm_trials, dm_trials // DM_TRIALS_PER_CHUNK, dm_first_trial, dm_last_trial
-
-
-# ---------------------------------------------------------------------------
-# 4. dedispersion cache 构建
-# ---------------------------------------------------------------------------
-
-
-def _build_dedispersion_cache(
-    height, dm_time_width, data_width, process_config, input_origin_raw=0
-):
-    """预计算细频率通道时移矩阵并分配常驻 GPU 缓冲。
+def make_binary_batch(dd_cache, rfi_mask, shifts_gpu, starts_gpu, cfg, apply_rfi):
+    """一次 launch 生成整批 (N, class_block_size, 512) cutout 并原位做 binary 预处理，返回 ``(batch, 全频平均轮廓)``。
 
     Args:
-        height        : DM trial 数（dm_range / dm_step）。
-        dm_time_width : 后降采样输出时间维，已补齐至 block_size 的整数倍。
-        data_width    : 原始输入时间维，包含负/正 DM 两侧的读取余量。
-        input_origin_raw: 当前搜索 block 起点在输入数组中的原始采样位置。
+        shifts_gpu : (N, NCHAN) int32 逐细通道整数时移。
+        starts_gpu : (N,) int32 各 cutout 在输入窗口中的原始采样起点。
+        apply_rfi  : 是否把坏通道 / 坏时间采样替换为 coarse channel 均值。
+
+    预处理与训练侧一致：+1 后按通道除以时间均值，再按 5%/95% 分位截断并缩放到 [0, 1]（离散 kthvalue，训练侧为插值
+    百分位数）。轮廓 (N, time) 取截断前的值，供 S/N 计算。
     """
-    freq_float32  = freq.astype(np.float32, copy=False)
-    freq_inv2     = np.float32(1.0) / (freq_float32 * freq_float32)
-    freq_max_inv2 = float(freq_inv2[-1])
 
-    # cache 覆盖全部细通道；动态 RFI mask 在每个输入窗口上单独计算。
-    # FS1 / FS2 严格按原始频带中点二分；4096-channel、1000--1500 MHz 数据即
-    # FS1=[1000, 1250) MHz，FS2=[1250, 1500) MHz。
-    split_pos = freq_reso // 2 - 1
+    output = cp.empty((len(starts_gpu), cfg.class_block_size, 512), dtype=cp.float32)
+    _CUTOUT_KERNEL(((cfg.class_block_size * 512 + 127) // 128, len(starts_gpu)), (128,),
+                   (output, dd_cache.raw_data_gpu, shifts_gpu, starts_gpu, rfi_mask.coarse_mean_gpu, rfi_mask.bad_channel_gpu,
+                    rfi_mask.bad_time_gpu, np.int32(apply_rfi), dd_cache.raw_data_gpu.shape[0], nchan, cfg.class_block_size,
+                    down_time_rate, down_freq_rate, rfi_down_time_rate, np.float32(1.0 / pol_count)))
+    batch = torch.from_dlpack(output)
+    batch.add_(1.0)
+    batch.div_(batch.mean(dim=1, keepdim=True))
+    profile = batch.mean(dim=2)
+    normalize_batch_gpu(batch, low=0.05, high=0.95)
 
-    dm_values = np.arange(height, dtype=np.float32) * process_config.dm_step + process_config.dm_min
-    delta_inv2 = (freq_inv2 - freq_max_inv2).astype(np.float32)
-    # shift 必须保留原始采样精度；时间平均在 GPU kernel 内、完成频率对齐之后执行。
-    factor         = np.float32(4.15e3 / time_reso)
-    shift_unit_raw = factor * delta_inv2
-    shift_base     = np.trunc(dm_values[:, None] * shift_unit_raw[None, :]).astype(np.int32)
-    shift_base += np.int32(input_origin_raw)
-
-    return DedispersionCache(
-        split_pos          = split_pos,
-        shift_base_gpu     = cp.asarray(shift_base),
-        shift_unit_raw_cpu = shift_unit_raw,
-        shift_unit_raw_gpu = cp.asarray(shift_unit_raw),
-        dm_time_gpu        = cp.empty((3, height, dm_time_width), dtype=cp.float32),
-        raw_data_gpu       = cp.empty((data_width, freq_reso), dtype=cp.uint16),
-        data_cumsum_gpu    = cp.empty((min(process_config.prefix_channel_chunk, freq_reso), data_width), dtype=cp.float32),
-        dm_time_width      = dm_time_width,
-        data_width         = data_width,
-    )
+    return batch, profile
 
 
-def _prepare_rfi_gpu(raw_data_gpu, process_config):
-    """生成带通归一化均值、坏 coarse-channel mask 和零 DM 时间 mask。
+def classify_dual_batch(groups, dd_cache, rfi_mask, class_model, cfg):
+    """先判定原始切片，再对通过者判定 RFI 掩码切片；两次正类概率都须严格大于 class_threshold。
 
-    数据已经在 GPU；融合 kernel 直接生成固定 393.216 us 时间分辨率、512-channel
-    频率分辨率的轻量统计矩阵。RFI 时间分辨率不依赖搜索 ``time_factor``。
-    每个 coarse channel 用两项统计量判定：
-
-    * 平均电平低于有效频段中位数的 ``rfi_level_ratio``：带边/坏通道；
-    * 时间变异系数高于有效通道中位数的 ``rfi_cv_ratio``：脉冲型 RFI。
-
-    频率 mask 长度固定为 512，被判坏的一项对应 ``down_freq_rate`` 个原始细通道。时间 mask 在
-    ``time/rfi_down_time_rate`` 分辨率上，用频率归一化后的全频平均显著性与通道
-    占用率联合判定，并向两侧各扩一个 bin。坏频率通道在 DM-time 输入中置零，
-    坏时间 bin 以归一化基线 1 替换；没有额外固定频段或固定时间掩码。
+    ``groups`` 为 ``[(start_raw, shifts, 候选列表), ...]``。返回通过者的
+    ``[(group, 掩码切片 | None, 全频轮廓, 原始分数, 掩码分数), ...]``：切片只在保存图片时回传。
     """
-    input_time           = int(raw_data_gpu.shape[0])
-    coarse_channel_count = freq_reso // down_freq_rate
-    rfi_time_bins        = (input_time + rfi_down_time_rate - 1) // rfi_down_time_rate
 
-    if not process_config.rfi_filter:
-        coarse_mean_gpu = cp.mean(
-            raw_data_gpu.reshape(input_time, coarse_channel_count, down_freq_rate),
-            axis  = (0, 2),
-            dtype = cp.float32,
-        )
-        return (
-            coarse_mean_gpu,
-            cp.zeros(coarse_channel_count, dtype=cp.bool_),
-            cp.zeros(rfi_time_bins, dtype=cp.bool_),
-        )
+    starts_gpu = cp.asarray([start for start, _, _ in groups], dtype=cp.int32)
+    shifts_gpu = cp.asarray(np.stack([shifts for _, shifts, _ in groups]))
+    for apply_rfi in (False, True):
+        batch, profile = make_binary_batch(dd_cache, rfi_mask, shifts_gpu, starts_gpu, cfg, apply_rfi)
+        with torch.inference_mode():
+            scores = torch.softmax(class_model(batch.unsqueeze(1)), dim=1)[:, 1].cpu().numpy().astype(np.float64)
+        # float64 保持配置阈值的 Python 浮点精度，避免比较时被舍入到 float32；NaN 比较恒为 False。
+        keep = np.flatnonzero(scores > cfg.class_threshold)
+        if not keep.size: return []
+        if not apply_rfi:
+            # 第二轮只处理第一轮通过的切片；先释放第一轮 batch 以降低峰值显存。
+            keep_gpu               = cp.asarray(keep)
+            groups, raw_scores     = [groups[i] for i in keep], scores[keep]
+            shifts_gpu, starts_gpu = shifts_gpu[keep_gpu], starts_gpu[keep_gpu]
+            del batch
+    selected = torch.as_tensor(keep, device=batch.device)
+    images   = batch[selected].cpu().numpy() if cfg.save_plot else [None] * len(keep)
+    profiles = profile[selected].cpu().numpy()
 
-    coarse_time_gpu = cp.empty((rfi_time_bins, coarse_channel_count), dtype=cp.float32)
-    total = rfi_time_bins * coarse_channel_count
-    _COARSE_TIME_KERNEL(
-        ((total + 255) // 256,),
-        (256,),
-        (
-            raw_data_gpu,
-            coarse_time_gpu,
-            rfi_time_bins,
-            freq_reso,
-            rfi_down_time_rate,
-            down_freq_rate,
-        ),
-    )
-    coarse_mean_gpu = coarse_time_gpu.mean(axis=0, dtype=cp.float32)
-    coarse_cv_gpu   = coarse_time_gpu.std(axis=0, dtype=cp.float32) / (
-        coarse_mean_gpu + np.float32(1.0e-6)
-    )
-    median_level_gpu = cp.maximum(cp.median(coarse_mean_gpu), np.float32(1.0e-6))
-    cv_limit_gpu      = cp.maximum(
-        cp.median(coarse_cv_gpu) * np.float32(process_config.rfi_cv_ratio),
-        np.float32(1.0e-3),
-    )
-    bad_channel_mask_gpu = (
-        coarse_mean_gpu < median_level_gpu * np.float32(process_config.rfi_level_ratio)
-    ) | (coarse_cv_gpu > cv_limit_gpu)
-    bad_time_mask_gpu = cp.zeros(rfi_time_bins, dtype=cp.bool_)
-
-    if process_config.rfi_zero_dm_filter:
-        good_channel_mask_gpu   = ~bad_channel_mask_gpu
-        good_channel_count_gpu  = cp.count_nonzero(good_channel_mask_gpu).astype(cp.float32)
-        normalization_count_gpu = cp.maximum(good_channel_count_gpu, np.float32(1.0))
-        coarse_time_gpu /= coarse_mean_gpu[None, :] + np.float32(1.0e-6)
-        coarse_time_gpu[:, bad_channel_mask_gpu] = np.float32(0.0)
-        zero_dm_gpu = coarse_time_gpu.sum(axis=1, dtype=cp.float32) / normalization_count_gpu
-        reference_cv_gpu = cp.nanmedian(cp.where(good_channel_mask_gpu, coarse_cv_gpu, cp.nan))
-        reference_cv_gpu = cp.nan_to_num(reference_cv_gpu, nan=0.0, copy=False)
-        occupancy_gpu = cp.count_nonzero(
-            coarse_time_gpu > np.float32(1.0) + np.float32(3.0) * reference_cv_gpu,
-            axis=1,
-        ) / normalization_count_gpu
-        zero_dm_center = cp.median(zero_dm_gpu)
-        zero_dm_sigma  = cp.maximum(
-            np.float32(1.4826) * cp.median(cp.abs(zero_dm_gpu - zero_dm_center)),
-            np.float32(1.0e-4),
-        )
-        raw_bad_time_gpu = (
-            (
-                zero_dm_gpu
-                > zero_dm_center
-                + np.float32(process_config.rfi_zero_dm_sigma) * zero_dm_sigma
-            )
-            & (occupancy_gpu >= np.float32(process_config.rfi_zero_dm_occupancy))
-            & (good_channel_count_gpu > 0)
-        )
-        bad_time_mask_gpu = raw_bad_time_gpu.copy()
-        bad_time_mask_gpu[1:] |= raw_bad_time_gpu[:-1]
-        bad_time_mask_gpu[:-1] |= raw_bad_time_gpu[1:]
-
-    if process_config.verbose:
-        bad_channel_count = int(cp.count_nonzero(bad_channel_mask_gpu).get())
-        bad_time_count    = int(cp.count_nonzero(bad_time_mask_gpu).get())
-        rfi_bin_us        = time_reso * rfi_down_time_rate * 1e6
-        print(
-            f"[RFI] masked {bad_channel_count}/{coarse_channel_count} coarse channels, "
-            f"{bad_time_count}/{bad_time_mask_gpu.size} zero-DM bins "
-            f"({bad_time_count * rfi_bin_us / 1e3:.3f} ms; {rfi_bin_us:.3f} us/bin)"
-        )
-
-    return coarse_mean_gpu, bad_channel_mask_gpu, bad_time_mask_gpu
+    return list(zip((groups[i] for i in keep), images, profiles, raw_scores[keep], scores[keep]))
 
 
-def d_dm_time_g(data, dd_cache, process_config):
-    """在原始时间/频率分辨率消色散后融合下采样，返回常驻显存的结果。
+def profile_snr(profile):
+    """峰值 S/N = (max - median) / (1.4826 × MAD)；轮廓为常数（如整段被掩码）时噪声为 0，返回 None。"""
 
-    Args:
-        data          : 单个 ``(time, freq_reso)`` uint16 numpy，或此类数组的序列；
-                        均未做时间/频率下采样。
-    """
-    data_parts    = (data,) if isinstance(data, np.ndarray) else tuple(data)
-    input_time    = sum(part.shape[0] for part in data_parts)
-    height        = int(dd_cache.dm_time_gpu.shape[1])
-    dm_time_width = dd_cache.dm_time_width
-    if input_time != dd_cache.data_width:
-        raise ValueError(
-            f"data input_time {input_time} must equal cache.data_width {dd_cache.data_width}"
-        )
+    baseline = np.median(profile)
+    noise    = 1.4826 * np.median(np.abs(profile - baseline))
 
-    if any(part.ndim != 2 or part.shape[1] != freq_reso for part in data_parts):
-        raise ValueError(f"each data part must have shape (time, {freq_reso})")
+    return float((profile.max() - baseline) / noise) if noise > 0 else None
 
-    # 直接逐文件写入 GPU 对应切片，避免 CPU 端每轮重新拼接约 3 GiB 数据。
-    offset = 0
-    for part in data_parts:
-        stop = offset + part.shape[0]
-        dd_cache.raw_data_gpu[offset:stop].set(np.ascontiguousarray(part, dtype=np.uint16))
-        offset = stop
+# 10. 绘图 ------------------------------------------------------------------------------------
 
-    # RFI 统计覆盖完整输入窗口，包括负、正 DM 色散所需的读取余量。
-    coarse_mean_gpu, bad_channel_mask_gpu, bad_time_mask_gpu = _prepare_rfi_gpu(
-        dd_cache.raw_data_gpu, process_config
-    )
+def plot_candidate(image_bgr, cx, cy, burst, out_path, chunk, num_dm_chunks, dm_span, cfg):
+    """左：DM-time 检测图（共 num_dm_chunks 个、每个宽 dm_span 的 DM chunk 中的第 chunk 个），在 CenterNet 亚像素
+    中心处画空心十字；右：消色散后的 burst 时频图。"""
 
-    BLOCK_TIME, BLOCK_DM = 32, 32
-    nthreads = (BLOCK_TIME, BLOCK_DM)
-    nblocks  = ((dm_time_width + BLOCK_TIME - 1) // BLOCK_TIME, (height + BLOCK_DM - 1) // BLOCK_DM)
-    channel_chunk = dd_cache.data_cumsum_gpu.shape[0]
-    # 全窗口 RFI 统计供所有块共享；每块延续原始细通道顺序和 float32 累计值。
-    for freq_start in range(0, freq_reso, channel_chunk):
-        freq_count = min(channel_chunk, freq_reso - freq_start)
-        prefix = dd_cache.data_cumsum_gpu[:freq_count]
-        # 时间维使用 grid.x，避免长输入超过 grid.y 的 65535 块限制。
-        _PREPARE_KERNEL(
-            ((input_time + 31) // 32, (freq_count + 31) // 32),
-            (32, 8),
-            (dd_cache.raw_data_gpu, coarse_mean_gpu, bad_channel_mask_gpu,
-             bad_time_mask_gpu, prefix, input_time, freq_reso, freq_start,
-             freq_count, rfi_down_time_rate, down_freq_rate),
-        )
-        cp.cumsum(prefix, axis=1, out=prefix)
-        _DE_DISP_KERNEL(
-            nblocks, nthreads,
-            (dd_cache.dm_time_gpu, prefix, dd_cache.shift_base_gpu,
-             freq_reso, dd_cache.split_pos, height, freq_start, freq_count,
-             dm_time_width, input_time, down_time_rate, down_freq_rate),
-        )
-    del coarse_mean_gpu, bad_channel_mask_gpu, bad_time_mask_gpu
-    return dd_cache.dm_time_gpu
+    def time_axis(n_pixels, duration_ms, ms_decimals):
+        """时间轴 5 个刻度；时长达到 1 s 时改用秒。"""
 
+        seconds = duration_ms >= 1000.0
+        ticks   = np.linspace(0, duration_ms, 5) / (1000.0 if seconds else 1.0)
+        plt.xticks(np.linspace(0, n_pixels, 5), np.round(ticks, 3 if seconds else ms_decimals))
+        plt.xlabel(f"Time ({'s' if seconds else 'ms'})")
 
-# ---------------------------------------------------------------------------
-# 5. GPU normalize：percentile → kthvalue 加速
-# ---------------------------------------------------------------------------
+    marked, x, y, color = image_bgr.copy(), int(round(cx)), int(round(cy)), (0, 220, 0)
+    for begin, end in (((x - 9, y), (x - 3, y)), ((x + 3, y), (x + 9, y)), ((x, y - 9), (x, y - 3)), ((x, y + 3), (x, y + 9))):
+        cv2.line(marked, begin, end, color, 1)
+    cv2.circle(marked, (x, y), 3, color, 1)
 
-
-def _normalize_batch_gpu(img_flat):
-    """(N, H, W) GPU tensor → 按图独立做 1% / 99.5% 分位截断 + min-max 归一化到 [0, 1]。
-
-    用 torch.kthvalue 取分位（O(n) selection），比 torch.quantile 基于 sort 的实现快 2-3×。
-    """
-    flat  = img_flat.reshape(img_flat.shape[0], -1)
-    total = flat.shape[1]
-    k1    = max(1, int(round(total * 0.010)))
-    k2    = max(1, int(round(total * 0.995)))
-
-    vmin = flat.kthvalue(k1, dim=1).values[:, None, None]
-    vmax = flat.kthvalue(k2, dim=1).values[:, None, None]
-    img_flat.clamp_(vmin, vmax)
-    imin = img_flat.amin(dim=(1, 2), keepdim=True)
-    imax = img_flat.amax(dim=(1, 2), keepdim=True)
-    return img_flat.sub_(imin).div_(imax - imin + 1e-8)
-
-
-def preprocess_data_gpu(data: torch.Tensor, exp_cut: float = 5.0) -> torch.Tensor:
-    """单张 (T, F) GPU tensor 的归一化，与 binary_data.BurstDataset.preprocess 等价。
-
-    quantile → kthvalue 加速；FP 用法上无差异。
-    """
-    data.add_(1.0)
-    data.div_(data.mean(dim=0, keepdim=True) + 1e-8)
-    flat  = data.reshape(-1)
-    total = flat.shape[0]
-    k_lo  = max(1, int(round(total * exp_cut / 100.0)))
-    k_hi  = max(1, int(round(total * (1.0 - exp_cut / 100.0))))
-    lo    = flat.kthvalue(k_lo).values
-    hi    = flat.kthvalue(k_hi).values
-    data.clamp_(lo, hi)
-    data_min = data.min()
-    data_max = data.max()
-    return data.sub_(data_min).div_(data_max - data_min + 1e-8)
-
-
-def _dedisperse_cutout_postdown_gpu(dd_cache, dm_value, toa_samp, output, input_origin_raw=0):
-    """把消色散和下采样结果直接写入预分配的 CuPy binary batch 行。"""
-    block_size     = int(output.shape[0])
-    expected_shape = (block_size, freq_reso // down_freq_rate)
-    if (
-        not isinstance(output, cp.ndarray)
-        or output.shape != expected_shape
-        or output.dtype != cp.float32
-        or not output.flags.c_contiguous
-    ):
-        raise ValueError(
-            f"binary output 必须是连续 CuPy float32 array {expected_shape}，"
-            f"实际为 shape={tuple(output.shape)}, dtype={output.dtype}"
-        )
-    start_down = max(0, int(toa_samp) - block_size // 2)
-    start_raw  = input_origin_raw + start_down * down_time_rate
-    shifts_gpu = cp.trunc(float(dm_value) * dd_cache.shift_unit_raw_gpu).astype(cp.int32)
-    total = output.size
-    _CUTOUT_KERNEL(
-        ((total + 127) // 128,),
-        (128,),
-        (
-            output,
-            dd_cache.raw_data_gpu,
-            shifts_gpu,
-            dd_cache.raw_data_gpu.shape[0],
-            freq_reso,
-            start_raw,
-            block_size,
-            down_time_rate,
-            down_freq_rate,
-            np.float32(1.0 if nbits == 2 else 0.5),
-        ),
-    )
-
-
-# ---------------------------------------------------------------------------
-# 6. 检测解码接口
-# ---------------------------------------------------------------------------
-# 期望 decode_fn 签名 :
-#     decode_fn(raw_pred, conf_thr=...) -> list[(scores_np, centers_xy_np)]
-
-
-# ---------------------------------------------------------------------------
-# 7. 绘图工具
-# ---------------------------------------------------------------------------
-
-
-def _draw_detection(vis, cx, cy, color=(0, 220, 0)):
-    """在 CenterNet 亚像素中心坐标处画空心十字。"""
-    x, y = int(round(cx)), int(round(cy))
-    cv2.line(vis, (x - 9, y), (x - 3, y), color, 1)
-    cv2.line(vis, (x + 3, y), (x + 9, y), color, 1)
-    cv2.line(vis, (x, y - 9), (x, y - 3), color, 1)
-    cv2.line(vis, (x, y + 3), (x, y + 9), color, 1)
-    cv2.circle(vis, (x, y), 3, color, 1)
-
-
-def _save_plot(img_display, new_burst, out_path, d, block_size, process_config):
-    """左：DM-time 检测标记，右：dedispersed burst 频谱（time-freq）。"""
+    dm_start = cfg.dm_min + dm_span * chunk
     plt.figure(figsize=(7.5, 3))
     plt.subplot(121)
-    plt.imshow(img_display, origin="lower")
-    detector_time_ms      = block_size * time_reso * down_time_rate * 1e3
-    detector_time_seconds = detector_time_ms >= 1000.0
-    detector_tick_values  = np.linspace(0, detector_time_ms, 5)
-    if detector_time_seconds:
-        detector_tick_values /= 1000.0
-    plt.xticks(
-        np.linspace(0, 512, 5),
-        np.round(detector_tick_values, 3 if detector_time_seconds else 1),
-    )
-    dm_span        = DM_TRIALS_PER_CHUNK * process_config.dm_step
-    dm_chunk_start = process_config.dm_min + dm_span * d
-    dm_chunk_stop  = dm_chunk_start + dm_span
-    dm_ticks       = np.linspace(dm_chunk_start, dm_chunk_stop, 5)
-    plt.yticks(np.linspace(0, 512, 5), [f"{value:g}" for value in dm_ticks])
-    plt.xlabel(f"Time ({'s' if detector_time_seconds else 'ms'})")
-    plt.ylabel("DM (pc cm-3)")
-    num_dm_chunks = int(round(process_config.dm_range / dm_span))
-    plt.title(
-        f"DM chunk {d + 1}/{num_dm_chunks}: {dm_chunk_start:g}-{dm_chunk_stop:g}",
-        fontsize=10,
-    )
-
+    plt.imshow(marked, origin='lower')
+    time_axis(512, cfg.block_size * time_reso * down_time_rate * 1e3, 1)
+    plt.yticks(np.linspace(0, 512, 5), [f'{value:g}' for value in np.linspace(dm_start, dm_start + dm_span, 5)])
+    plt.ylabel('DM (pc cm-3)')
+    plt.title(f'DM chunk {chunk + 1}/{num_dm_chunks}: {dm_start:g}-{dm_start + dm_span:g}', fontsize=10)
     plt.subplot(122)
-    plt.imshow(new_burst.T, origin="lower", cmap=_BURST_CMAP)
-    plt.yticks(
-        np.linspace(0, 512, 6),
-        np.round(np.linspace(freq.min(), freq.max(), 6)).astype(np.int64),
-    )
-    burst_time_bins    = int(new_burst.shape[0])
-    burst_time_ms      = burst_time_bins * time_reso * down_time_rate * 1e3
-    burst_time_seconds = burst_time_ms >= 1000.0
-    burst_tick_values  = np.linspace(0, burst_time_ms, 5)
-    if burst_time_seconds:
-        burst_tick_values /= 1000.0
-    plt.xticks(
-        np.linspace(0, burst_time_bins, 5),
-        np.round(burst_tick_values, 3 if burst_time_seconds else 2),
-    )
-    plt.xlabel(f"Time ({'s' if burst_time_seconds else 'ms'})")
-    plt.ylabel("Frequency (MHz)")
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.imshow(burst.T, origin='lower', cmap=_BURST_CMAP)
+    time_axis(burst.shape[0], burst.shape[0] * time_reso * down_time_rate * 1e3, 2)
+    plt.yticks(np.linspace(0, 512, 6), np.round(np.linspace(freq.min(), freq.max(), 6)).astype(np.int64))
+    plt.ylabel('Frequency (MHz)')
+    plt.savefig(out_path, dpi=300, bbox_inches='tight')
     plt.close()
 
+# 11. 主流程：读窗口 → 消色散 → 检测 → 分类 → 保存 --------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 8. 主处理流程：消色散 → 检测候选 → burst 提取 → 分类 → 保存
-# ---------------------------------------------------------------------------
+def process_fits_list(fits_list, save_path, model, class_model, cfg, decode_fn,
+                      n_search_files=None, task_identifier=None, task_info=None, bad_fits_log=None):
+    """两阶段搜索主循环；检测模型、binary 模型与解码函数均由 caller 提供。
 
-
-def process_fits_list(
-    fits_list,
-    save_path,
-    model,
-    class_model,
-    process_config,
-    decode_fn,
-    n_search_files=None,
-    task_identifier=None,
-    task_info=None,
-    bad_fits_log=None,
-):
-    """两阶段搜索的核心循环（model-agnostic：模型与解码均由 caller 提供）。
-
-    Parameters
-    ----------
-    fits_list :
-        待处理的 fits 文件绝对路径列表（已排序）。
-    save_path :
-        结果保存目录。
-    model :
-        中心检测模型（已 ``.eval()``、已 ``.to(device)``）。
-    class_model :
-        二分类模型（已 ``.eval()``、已 ``.to(device)``）。
-    process_config :
-        :class:`ProcessConfig` 实例。
-    decode_fn :
-        ``decode_fn(raw_pred, conf_thr) -> list[(scores_np, centers_xy_np)]``。
-    n_search_files :
-        仅对前 ``n_search_files`` 个文件启动检索 block，其余文件只作消色散读取提前量
-        （gate.py 按 GPU 切分单个连续观测时用，避免段间重复检索）。``None`` 表示全部检索。
+    Args:
+        fits_list       : 已排序的 FITS 路径列表。
+        save_path       : 结果目录。
+        model           : CenterNet 检测模型（已 eval、已在 device 上）。
+        class_model     : binary 分类模型（已 eval、已在 device 上）。
+        cfg             : :class:`ProcessConfig`。
+        decode_fn       : ``decode_fn(raw_pred, conf_thr) -> [(scores_np, centers_xy_np), ...]``，每张检测图一项；
+                          无检测的图为 ``(None, None)``。
+        n_search_files  : 只对前 n_search_files 个文件启动搜索 block，其余只作色散读取余量（gate 按 GPU 切分
+                          连续观测时避免段间重复搜索）；None 表示全部搜索。
+        task_identifier : 写入 manifest 与坏文件日志的任务标识。
+        task_info       : 任务元数据；``read_prefix_files`` 为列表开头只作负 DM 余量的文件数。
+        bad_fits_log    : 坏文件日志路径（TSV 追加写入）。
     """
-    if not fits_list:
-        return
-    if n_search_files is not None and n_search_files < 0:
-        raise ValueError(f"n_search_files={n_search_files} 不能为负数")
 
-    fits_list  = list(fits_list)
-    block_size = process_config.block_size
+    # ── 1. 观测参数与配置自检 ───────────────────────────────────────────────────────────────
+    task_info         = task_info or {}
+    read_prefix_files = task_info.get('read_prefix_files', 0)
+    read_obs_params(fits_list[0], cfg.time_factor)
+    dm_trials, dm_last_trial, pre_files, post_files = validate_config(cfg)
     os.makedirs(save_path, exist_ok=True)
-    manifest_path = os.path.join(save_path, process_config.manifest_name)
-    get_obparams(fits_list[0], process_config.time_factor)
 
-    read_prefix_files = int((task_info or {}).get("read_prefix_files", 0))
-    if read_prefix_files < 0 or read_prefix_files >= len(fits_list):
-        raise ValueError(f"read_prefix_files={read_prefix_files} 与输入文件数不兼容")
+    # ── 2. 窗口几何 ─────────────────────────────────────────────────────────────────────────
+    # 一个搜索 block 跨 files_per_block 个文件，搜索采样数向上补齐到 block_size 的整数倍（短文件的缺口由补齐段
+    # 填充），即 num_slices 个时间切片；输入窗口在 block 前后再加负 / 正 DM 的色散读取余量。
+    block_size      = cfg.block_size
+    files_per_block = -(-down_time_rate * block_size // file_leng)
+    num_slices      = -(-files_per_block * file_leng // (down_time_rate * block_size))
+    window_files    = pre_files + files_per_block + post_files
+    block_origin    = pre_files * file_leng
+    window_samples  = (pre_files + post_files) * file_leng + num_slices * block_size * down_time_rate
+    # 检测图几何：每 1024 个 DM trial 一张图，DM 方向每像素 dm_pool 个 trial，时间方向每像素 time_pool 个搜索采样。
+    num_dm_chunks   = dm_trials // DM_TRIALS_PER_CHUNK
+    dm_span         = DM_TRIALS_PER_CHUNK * cfg.dm_step
+    dm_pool         = DM_TRIALS_PER_CHUNK // 512
+    dm_per_pixel    = dm_pool * cfg.dm_step
+    time_pool       = block_size // 512
+    sample_seconds  = time_reso * down_time_rate
+    dd_cache        = build_dedispersion_cache(dm_trials, num_slices * 512, down_time_rate * time_pool,
+                                               window_samples, block_origin, cfg)
+    if cfg.verbose:
+        print(f'[Window] files_per_block={files_per_block}, window_files={window_files}, '
+              f'{num_slices} slices x {num_dm_chunks} DM chunks')
 
-    input_start_mjd = get_fits_start_mjd(fits_list[read_prefix_files])
+    # ── 3. 搜索范围与预读计划 ───────────────────────────────────────────────────────────────
+    # 搜索 block 起点为 [read_prefix_files, search_stop) 内每 files_per_block 个文件一个；之后的文件只作色散余量。
+    search_stop     = len(fits_list) if n_search_files is None else min(len(fits_list), read_prefix_files + n_search_files)
+    block_starts    = range(read_prefix_files, search_stop, files_per_block)
+    final_read_stop = min(len(fits_list), block_starts[-1] - pre_files + window_files)
+    prefetch_next   = max(0, read_prefix_files - pre_files)
 
-    block_file = int(np.ceil(down_time_rate * block_size / file_leng))
-    down_file_leng = block_file * file_leng // down_time_rate
-    # 短文件向上补齐检测窗口，缺少的原始采样复用后面的随机噪声补齐逻辑。
-    down_file_leng = ((down_file_leng + block_size - 1) // block_size) * block_size
+    # ── 4. manifest 中整个 run 不变的字段 ──────────────────────────────────────────────────
+    input_start_mjd = get_fits_start_mjd(fits_list[read_prefix_files]) if cfg.save_manifest else None
+    run_meta        = {
+        'task_identifier'          : task_identifier,
+        'root'                     : task_info.get('root'),
+        'source'                   : task_info.get('source'),
+        'date'                     : task_info.get('date'),
+        'beam'                     : task_info.get('beam'),
+        'input_start_mjd'          : input_start_mjd,
+        'time_reso'                : time_reso,
+        'down_time_rate'           : down_time_rate,
+        'rfi_down_time_rate'       : rfi_down_time_rate,
+        'rfi_time_reso'            : time_reso * rfi_down_time_rate,
+        'rfi_filter'               : bool(cfg.rfi_filter),
+        'rfi_active_sigma'         : float(cfg.rfi_active_sigma),
+        'rfi_active_smooth_bins'   : int(cfg.rfi_active_smooth_bins),
+        'rfi_entropy_sigma'        : float(cfg.rfi_entropy_sigma),
+        'rfi_entropy_max_time_bins': int(cfg.rfi_entropy_max_time_bins),
+        'rfi_zero_dm_filter'       : bool(cfg.rfi_zero_dm_filter),
+        'rfi_zero_dm_sigma'        : float(cfg.rfi_zero_dm_sigma),
+        'rfi_zero_dm_cv_sigma'     : float(cfg.rfi_zero_dm_cv_sigma),
+        'rfi_zero_dm_occupancy'    : float(cfg.rfi_zero_dm_occupancy),
+        'rfi_zero_dm_dilate_bins'  : int(cfg.rfi_zero_dm_dilate_bins),
+        'rfi_method'               : 'quiet_normalized_two_scale_entropy_mad_zero_dm_window',
+        'class_mode'               : 'raw_and_masked',
+        'snr_method'               : 'masked_bandpass_fullband_peak_mad',
+        'file_leng'                : file_leng,
+        'det_prob'                 : float(cfg.det_prob),
+        'class_threshold'          : float(cfg.class_threshold),
+        'dm_threshold'             : float(cfg.dm_threshold),
+        'dm_min'                   : float(cfg.dm_min),
+        'dm_range'                 : float(cfg.dm_range),
+        'dm_max'                   : float(cfg.dm_min + cfg.dm_range),
+        'dm_step'                  : float(cfg.dm_step),
+        'block_size'               : int(block_size),
+        'dm_span'                  : float(dm_span),
+        'dm_trials'                : dm_trials,
+        'dm_chunk_trials'          : DM_TRIALS_PER_CHUNK,
+        'dm_last_trial'            : dm_last_trial,
+    }
 
-    # 校验配置并把物理 DM 区间换算成 trial 几何和读取余量。
-    dm_trials, num_dm_chunks, dm_first_trial, dm_last_trial = _validate_config(
-        process_config, block_size, down_file_leng
-    )
-    required_prefix_files, dds_file = _dispersion_file_margins(dm_first_trial, dm_last_trial)
-    comb_file        = required_prefix_files + block_file + dds_file  # 前余量 + block + 后余量
-    input_origin_raw = required_prefix_files * file_leng
-    if process_config.verbose:
-        print(block_file, comb_file)
+    # ── 5. 逐个搜索 block ──────────────────────────────────────────────────────────────────
+    file_cache, prefetch_futures = {}, {}
+    manifest_context = (open(os.path.join(save_path, cfg.manifest_name), 'a', encoding='utf-8', buffering=1)
+                        if cfg.save_manifest else nullcontext(None))
+    with manifest_context as manifest, ThreadPoolExecutor(max_workers=cfg.fits_prefetch_workers) as prefetcher:
+        for i in block_starts:
+            block_name = os.path.splitext(os.path.basename(fits_list[i]))[0]
+            if cfg.verbose: print(block_name)
 
-    comb_file_leng = (
-        (required_prefix_files + dds_file) * file_leng + down_file_leng * down_time_rate
-    )  # 补齐后的原始输入长度，包含前后色散余量
-
-    dd_cache = _build_dedispersion_cache(
-        dm_trials,
-        down_file_leng,
-        comb_file_leng,
-        process_config,
-        input_origin_raw=input_origin_raw,
-    )
-
-    # 检测图几何：[dm_min, dm_min + dm_range) 每 1024 个 trial 切一块，再平均到 512 行。
-    dm_span             = DM_TRIALS_PER_CHUNK * process_config.dm_step  # 每张图的物理 DM 宽度
-    dm_per_pixel_trials = DM_TRIALS_PER_CHUNK // 512                    # 固定为每像素 2 个 trial
-    dm_per_pixel        = dm_per_pixel_trials * process_config.dm_step
-    time_pool = block_size // 512  # 时间轴 pool 的倍数（block_size → 512）
-    dm_max = process_config.dm_min + process_config.dm_range
-
-    # 相邻 block 重叠 comb_file - block_file 个 fits；sliding-window 缓存让每个文件只读一次盘
-    # 每文件只在 load_func 内把前两个偏振相加；时间和频率轴都保持 FITS 原始采样。
-    file_cache       = {}
-    load_func        = load_2bit_fits_file if nbits == 2 else load_fits_file
-    prefetch_futures = {}
-    random_generator = np.random.default_rng()
-
-    # n_search_files 之外的文件仅提供色散读取余量，不启动搜索 block。
-    searchable_file_count = len(fits_list) - read_prefix_files
-    search_file_count     = (
-        searchable_file_count
-        if n_search_files is None
-        else min(n_search_files, searchable_file_count)
-    )
-    search_start     = read_prefix_files
-    search_stop      = search_start + search_file_count
-    last_block_start = search_start + ((max(search_file_count, 1) - 1) // block_file) * block_file
-    final_read_stop = min(
-        len(fits_list),
-        last_block_start - required_prefix_files + comb_file,
-    )
-
-    manifest_context = (
-        open(manifest_path, "a", encoding="utf-8", buffering=1)
-        if process_config.save_manifest
-        else nullcontext(None)
-    )
-    with (
-        manifest_context as manifest_stream,
-        ThreadPoolExecutor(max_workers=int(process_config.fits_prefetch_workers)) as prefetch_executor,
-    ):
-        for i in range(search_start, search_stop, block_file):
-            filename = os.path.splitext(os.path.basename(fits_list[i]))[0]
-            if i == search_start:
+            # 5.1 manifest 的 block 字段：起始 MJD 优先读 FITS 头，读不到时按文件序号推算。
+            if manifest is not None:
                 block_start_mjd = input_start_mjd
-            else:
-                try:
-                    block_start_mjd = get_fits_start_mjd(fits_list[i])
-                except (OSError, ValueError, KeyError, IndexError, TypeError):
-                    searched_index  = i - read_prefix_files
-                    block_start_mjd = (
-                        input_start_mjd
-                        + searched_index * file_leng * time_reso / 86400.0
-                    )
-            block_search_fits_count = min(block_file, search_stop - i)
-            if process_config.verbose:
-                print(filename)
-
-            # ── 文件读取与拼接（带 sliding-window 缓存）─────────────────────────
-            input_start          = i - required_prefix_files
-            prefix_padding_files = max(0, -input_start)
-            read_start           = max(0, input_start)
-            read_stop            = min(len(fits_list), input_start + comb_file)
-            needed = [
-                fits_list[file_index]
-                for file_index in range(read_start, read_stop)
-            ]
-            for fp in list(file_cache):
-                if fp not in needed:
-                    del file_cache[fp]
-
-            # 当前窗口和后续 FITS 按文件顺序进入预读队列，队列深度由 fits_prefetch_workers 控制。
-            prefetch_stop = min(
-                final_read_stop,
-                read_stop + int(process_config.fits_prefetch_workers),
-            )
-            for file_index in range(read_start, prefetch_stop):
-                fp = fits_list[file_index]
-                if fp not in file_cache and fp not in prefetch_futures:
-                    prefetch_futures[fp] = prefetch_executor.submit(load_func, fp)
-
-            for fp in needed:
-                if fp not in file_cache:
+                if i != read_prefix_files:
                     try:
-                        file_cache[fp] = prefetch_futures.pop(fp).result()
-                    except (
-                        OSError,
-                        ValueError,
-                        KeyError,
-                        IndexError,
-                        TypeError,
-                    ) as exc:
-                        if bad_fits_log:
-                            with open(bad_fits_log, "a", encoding="utf-8") as f:
-                                f.write(
-                                    f"{task_identifier}\t{fp}\t{type(exc).__name__}: {exc}\n"
-                                )
-                        print(f"[Bad FITS] {fp}: {exc}; using random replacement")
-                        file_cache[fp] = random_generator.integers(
-                            0,
-                            4 if nbits == 2 else 512,
-                            size  = (file_leng, freq_reso),
-                            dtype = np.uint16,
-                        )
-            raw_data = []
-            if prefix_padding_files:
-                # 观测起点没有更早数据时用噪声补齐，避免重复首个 FITS 产生周期性伪结构。
-                raw_data.append(
-                    random_generator.integers(
-                        0,
-                        4 if nbits == 2 else 512,
-                        size  = (prefix_padding_files * file_leng, freq_reso),
-                        dtype = np.uint16,
-                    )
-                )
-            raw_data.extend(file_cache[fp] for fp in needed)
+                        block_start_mjd = get_fits_start_mjd(fits_list[i])
+                    except _FITS_ERRORS:
+                        block_start_mjd = input_start_mjd + (i - read_prefix_files) * file_leng * time_reso / 86400.0
+                block_meta = {
+                    'block_start_mjd'        : block_start_mjd,
+                    'block_start_fits_path'  : fits_list[i],
+                    'block_start_fits_index' : i - read_prefix_files,
+                    'block_fits_count'       : int(min(files_per_block, search_stop - i)),
+                }
 
-            loaded_samples = sum(part.shape[0] for part in raw_data)
-            if loaded_samples < comb_file_leng:
-                padding = random_generator.integers(
-                    0,
-                    4 if nbits == 2 else 512,
-                    size  = (comb_file_leng - loaded_samples, freq_reso),
-                    dtype = np.uint16,
-                )
-                raw_data.append(padding)
+            # 5.2 读取窗口内的文件：滑动缓存 + 按文件顺序预读；读取失败的坏文件以采样数（int）记为补齐段。
+            input_start = i - pre_files
+            read_stop   = min(len(fits_list), input_start + window_files)
+            needed      = fits_list[max(0, input_start):read_stop]
+            for path in file_cache.keys() - set(needed):
+                del file_cache[path]
+            prefetch_stop = min(final_read_stop, read_stop + cfg.fits_prefetch_workers)
+            for path in fits_list[prefetch_next:prefetch_stop]:
+                prefetch_futures[path] = prefetcher.submit(read_fits_data, path)
+            prefetch_next = prefetch_stop
+            for path in needed:
+                if path in file_cache: continue
+                try:
+                    file_cache[path] = prefetch_futures.pop(path).result()
+                except _FITS_ERRORS as exc:
+                    if bad_fits_log:
+                        with open(bad_fits_log, 'a', encoding='utf-8') as f:
+                            f.write(f'{task_identifier}\t{path}\t{type(exc).__name__}: {exc}\n')
+                    print(f'[Bad FITS] {path}: {exc}; replaced with samples drawn from real data in the window')
+                    file_cache[path] = file_leng
 
-            # ── 原始时间/频率精度上传 → 消色散 → 融合时间/频率平均 ───────────────
-            new_data = d_dm_time_g(raw_data, dd_cache, process_config)
+            # 5.3 拼装输入窗口并消色散：观测起点之前、坏文件、末尾不足 window_samples 的部分都是补齐段，
+            #     内容在 GPU 上从真实数据抽样生成。
+            window  = [(None, -input_start * file_leng)] if input_start < 0 else []
+            window += [(path, file_cache[path]) for path in needed]
+            missing = window_samples - sum(part_length(part) for _, part in window)
+            if missing > 0: window.append((None, missing))
+            dm_time, rfi_mask = d_dm_time_g(window, dd_cache, cfg, noise_seed=i)
 
-            # ── 全 GPU 后处理 ───────────────────────────────────────────────────
-            new_data_t = torch.from_dlpack(new_data)  # (3, dm_trials, down_file_leng)，零拷贝视图
-
-            num_slices = down_file_leng // block_size
-            if process_config.verbose:
-                print(f"Processing {num_slices} slices, {num_dm_chunks} DM chunks")
+            # 5.4 DM 方向每 dm_pool 个 trial 平均成一行：(3, dm_trials, 像素) → (3 × num_dm_chunks, 512, 像素)，
+            #     第 band × num_dm_chunks + chunk 张为频带 band（全带 / 低半带 / 高半带）的第 chunk 个 DM chunk；
+            #     保留归一化前的值供 NPY 保存。
+            dm_images = torch.from_dlpack(dm_time).unflatten(1, (num_dm_chunks, 512, dm_pool)).mean(dim=3).flatten(0, 1)
 
             for j in range(num_slices):
-                # ── 切片 → 降采样 → 归一化（全在显存）──────────────────────────
-                slice_data = new_data_t[:, :, j * block_size : (j + 1) * block_size]
-                # 一次 reshape+mean 完成每个 chunk 内的 DM/时间等宽平均：
-                #   DM trial 轴 → (num_dm_chunks, 512, dm_per_pixel_trials)，时间轴 → (512, time_pool)
-                # 等宽均值池化满足结合律，故可一次性 pool 成 num_dm_chunks 张 512x512 检测图
-                img_batch = slice_data.reshape(
-                    3, num_dm_chunks, 512, dm_per_pixel_trials, 512, time_pool
-                ).mean(dim=(3, 5))  # (3, num_dm_chunks, 512, 512)
-                img_batch_flat = img_batch.flatten(0, 1)               # (N, 512, 512)
-                img_batch_flat = _normalize_batch_gpu(img_batch_flat)  # kthvalue 加速版
-
-                # ── 检测推理（数据已在显存，无 H2D；单通道输入）────────────────
-                det_input = img_batch_flat.unsqueeze(1)  # (N, 1, 512, 512)
+                # 5.5 检测：时间切片拷贝后原位归一化，整批送 CenterNet。
+                pixels = slice(j * 512, (j + 1) * 512)
+                images = dm_images[..., pixels].clone(memory_format=torch.contiguous_format)
+                normalize_batch_gpu(images)
                 with torch.inference_mode():
-                    raw_pred = model(det_input)
-                det_results = decode_fn(raw_pred, conf_thr=process_config.det_prob)
-                del raw_pred, det_input
-                if len(det_results) != img_batch_flat.shape[0]:
-                    raise ValueError(
-                        f"decode_fn 返回 {len(det_results)} 张图，"
-                        f"但 detector batch 为 {img_batch_flat.shape[0]}"
-                    )
+                    raw_pred = model(images.unsqueeze(1))
+                det_results = decode_fn(raw_pred, conf_thr=cfg.det_prob)
 
-                # 只保存轻量元数据；binary cutout 在下面按分类 batch 现算、现用、现释放。
-                candidates = []
-                for idx, (pred_scores, pred_centers) in enumerate(det_results):
-                    if pred_centers is None:
-                        continue
-                    pred_centers = np.asarray(pred_centers)
-                    if pred_centers.ndim != 2 or pred_centers.shape[1] != 2:
-                        raise ValueError(
-                            f"decode_fn 第 {idx} 张图必须返回 (N, 2) centers，"
-                            f"实际为 {pred_centers.shape}"
-                        )
-                    if pred_scores is not None and len(pred_scores) != len(pred_centers):
-                        raise ValueError(
-                            f"decode_fn 第 {idx} 张图的 scores/centers 数量不一致："
-                            f"{len(pred_scores)} != {len(pred_centers)}"
-                        )
-                    d = idx % num_dm_chunks
-                    for center_idx, center in enumerate(pred_centers):
-                        cx, cy = float(center[0]), float(center[1])
-                        if not np.isfinite(cx) or not np.isfinite(cy):
-                            continue
-                        score_val = float(pred_scores[center_idx]) if pred_scores is not None else 0.0
-                        dm_value = process_config.dm_min + d * dm_span + cy * dm_per_pixel
-                        if dm_value <= process_config.dm_threshold:
-                            continue
+                # 5.6 候选：亚像素中心换算 DM 与 TOA（搜索采样），只留 DM 高于 dm_threshold 的；
+                #     起点与逐通道时移完全相同的候选共用一个 cutout。
+                groups = {}
+                for idx, (det_scores, centers) in enumerate(det_results):
+                    if centers is None: continue
+                    band, chunk = divmod(idx, num_dm_chunks)
+                    for box_idx, (cx, cy) in enumerate(np.asarray(centers, dtype=np.float64)):
+                        dm_value = cfg.dm_min + chunk * dm_span + cy * dm_per_pixel
+                        if dm_value <= cfg.dm_threshold: continue
                         toa_samp = int(round(cx * time_pool + j * block_size))
-                        candidates.append(
-                            {
-                                "box_idx": center_idx,
-                                "idx": idx,
-                                "cx": cx,
-                                "cy": cy,
-                                "dm_value": float(dm_value),
-                                "score": score_val,
-                                "toa_samp": toa_samp,
-                            }
-                        )
+                        start    = max(0, toa_samp - cfg.class_block_size // 2)
+                        shifts   = np.trunc(np.float32(dm_value) * dd_cache.shift_unit_raw).astype(np.int32)
+                        group    = groups.setdefault((start, shifts.tobytes()), (block_origin + start * down_time_rate, shifts, []))
+                        group[2].append({
+                            'idx'      : idx,
+                            'band'     : band,
+                            'chunk'    : chunk,
+                            'box_idx'  : box_idx,
+                            'cx'       : float(cx),
+                            'cy'       : float(cy),
+                            'dm'       : float(dm_value),
+                            'score'    : float(det_scores[box_idx]),
+                            'toa_samp' : toa_samp,
+                        })
+                groups = list(groups.values())
+                if cfg.verbose and (n_cands := sum(len(cands) for _, _, cands in groups)) > len(groups):
+                    print(f'[Binary] {n_cands} candidates share {len(groups)} cutouts')
 
-                if not candidates:
-                    del img_batch_flat, img_batch, slice_data
-                    continue
-
-                # 仅共享起始采样和逐细通道整数时移完全相同的 cutout。
-                cutout_groups = {}
-                for cand in candidates:
-                    start_down = max(0, cand["toa_samp"] - process_config.class_block_size // 2)
-                    shift_signature = (
-                        np.trunc(
-                            np.float32(cand["dm_value"]) * dd_cache.shift_unit_raw_cpu,
-                        )
-                        .astype(np.int32)
-                        .tobytes()
-                    )
-                    cutout_groups.setdefault((start_down, shift_signature), []).append(cand)
-                candidate_groups = list(cutout_groups.values())
-                if process_config.verbose and len(candidate_groups) < len(candidates):
-                    print(
-                        f"[Binary] reused {len(candidates) - len(candidate_groups)}/"
-                        f"{len(candidates)} exactly equivalent cutouts"
-                    )
-
-                # kernel 按 classifier_batch_size 直接生成分类 batch，控制 cutout 显存占用。
-                npy_paths     = {}
-                display_cache = {}
-                for batch_start in range(
-                    0, len(candidate_groups), process_config.classifier_batch_size
-                ):
-                    batch_candidate_groups = candidate_groups[
-                        batch_start : batch_start + process_config.classifier_batch_size
-                    ]
-                    burst_batch_gpu = cp.empty(
-                        (
-                            len(batch_candidate_groups),
-                            process_config.class_block_size,
-                            512,
-                        ),
-                        dtype=cp.float32,
-                    )
-                    for burst_index, candidate_group in enumerate(batch_candidate_groups):
-                        cand = candidate_group[0]
-                        _dedisperse_cutout_postdown_gpu(
-                            dd_cache,
-                            cand["dm_value"],
-                            cand["toa_samp"],
-                            burst_batch_gpu[burst_index],
-                            input_origin_raw=input_origin_raw,
-                        )
-
-                    # 整个 batch 只做一次 DLPack 零拷贝交接，再原位归一化。
-                    burst_batch = torch.from_dlpack(burst_batch_gpu)
-                    del burst_batch_gpu
-                    for new_burst in burst_batch:
-                        preprocess_data_gpu(new_burst)
-
-                    with torch.inference_mode():
-                        class_scores = (
-                            torch.softmax(
-                                class_model(burst_batch.unsqueeze(1)),
-                                dim=1,
-                            )[:, 1]
-                            .cpu()
-                            .tolist()
-                        )
-
-                    # 保存当前 batch 的正样本后立即释放 burst_batch。
-                    for candidate_group, new_burst, cls_score in zip(
-                        batch_candidate_groups, burst_batch, class_scores
-                    ):
-                        if cls_score <= process_config.class_threshold:
-                            continue
-                        burst_for_plot = new_burst.cpu().numpy() if process_config.save_plot else None
-                        for cand in candidate_group:
-                            k, d = divmod(cand["idx"], num_dm_chunks)
-
-                            if process_config.verbose:
-                                print(
-                                    f"Score: {cand['score']:.3f}, DM: {cand['dm_value']:.2f}, "
-                                    f"CLS: {cls_score:.3f}"
-                                )
-
-                            npy_path = None
-                            if process_config.save_npy:
-                                npy_path = npy_paths.get(k)
-                                if npy_path is None:
-                                    # 同一时间片/频带只回传和保存一次，避免候选间重复搬运。
-                                    data_slice = cp.asnumpy(
-                                        new_data[
-                                            k, :, j * block_size : (j + 1) * block_size
-                                        ]
-                                    )
-                                    npy_path = os.path.join(
-                                        save_path,
-                                        f"{filename}-TS{j:0>2d}-FS{k}.npy",
-                                    )
-                                    np.save(npy_path, data_slice)
-                                    npy_paths[k] = npy_path
-
-                            jpg_path = None
-                            if process_config.save_plot:
-                                base_display = display_cache.get(cand["idx"])
-                                if base_display is None:
-                                    base_display = (
-                                        img_batch_flat[cand["idx"]].cpu().numpy() * 255
-                                    ).astype(np.uint8)
-                                    base_display = cv2.cvtColor(base_display, cv2.COLOR_GRAY2BGR)
-                                    display_cache[cand["idx"]] = base_display
-                                img_display = base_display.copy()
-                                _draw_detection(img_display, cand["cx"], cand["cy"])
-                                jpg_path = os.path.join(
-                                    save_path,
-                                    f"{filename}-TS{j:0>2d}-FS{k}-BX{cand['box_idx']}"
-                                    f"-DM{cand['dm_value']:.1f}.jpg",
-                                )
-                                _save_plot(
-                                    img_display,
-                                    burst_for_plot,
-                                    jpg_path,
-                                    d,
-                                    block_size,
-                                    process_config,
-                                )
-
-                            if manifest_stream is not None:
-                                toa_sec    = cand["toa_samp"] * time_reso * down_time_rate
-                                signal_mjd = block_start_mjd + toa_sec / 86400.0
-                                task_meta  = task_info or {}
-                                record     = {
-                                    "task_identifier": task_identifier,
-                                    "root": task_meta.get("root"),
-                                    "source": task_meta.get("source"),
-                                    "date": task_meta.get("date"),
-                                    "beam": task_meta.get("beam"),
-                                    "input_start_mjd": input_start_mjd,
-                                    "block_start_mjd": block_start_mjd,
-                                    "block_start_fits_path": fits_list[i],
-                                    "block_start_fits_index": int(
-                                        i - read_prefix_files
-                                    ),
-                                    "block_fits_count": int(block_search_fits_count),
-                                    "toa_sec": toa_sec,
-                                    "signal_mjd": signal_mjd,
-                                    "toa_sample_from_block_start": int(
-                                        cand["toa_samp"] * down_time_rate
-                                    ),
-                                    "toa_sample_from_input_start": int(
-                                        (i - read_prefix_files) * file_leng
-                                        + cand["toa_samp"] * down_time_rate
-                                    ),
-                                    "time_reso": float(time_reso),
-                                    "down_time_rate": int(down_time_rate),
-                                    "rfi_down_time_rate": int(rfi_down_time_rate),
-                                    "rfi_time_reso": float(time_reso * rfi_down_time_rate),
-                                    "file_leng": int(file_leng),
-                                    "slice_index": int(j),
-                                    "freq_slice": int(k),
-                                    "dm_chunk": int(d),
-                                    "box_idx": int(cand["box_idx"]),
-                                    "cx": float(cand["cx"]),
-                                    "cy": float(cand["cy"]),
-                                    "dm": float(cand["dm_value"]),
-                                    "det_score": float(cand["score"]),
-                                    "class_score": float(cls_score),
-                                    "det_prob": float(process_config.det_prob),
-                                    "class_threshold": float(process_config.class_threshold),
-                                    "dm_threshold": float(process_config.dm_threshold),
-                                    "dm_min": float(process_config.dm_min),
-                                    "dm_range": float(process_config.dm_range),
-                                    "dm_max": float(dm_max),
-                                    "dm_step": float(process_config.dm_step),
-                                    "block_size": int(process_config.block_size),
-                                    "dm_span": float(dm_span),
-                                    "dm_trials": int(dm_trials),
-                                    "dm_chunk_trials": int(DM_TRIALS_PER_CHUNK),
-                                    "dm_last_trial": float(dm_last_trial),
-                                    "dm_chunk_start": float(
-                                        process_config.dm_min + d * dm_span
-                                    ),
-                                    "dm_chunk_stop": float(
-                                        process_config.dm_min + (d + 1) * dm_span
-                                    ),
-                                    "jpg_path": jpg_path,
-                                    "npy_path": npy_path,
+                # 5.7 binary 分类与保存：按 classifier_batch_size 分批；同一张检测图的 NPY 与底图只生成一次。
+                npy_paths, base_images = {}, {}
+                for batch_start in range(0, len(groups), cfg.classifier_batch_size):
+                    batch_groups = groups[batch_start:batch_start + cfg.classifier_batch_size]
+                    passed       = classify_dual_batch(batch_groups, dd_cache, rfi_mask, class_model, cfg)
+                    for (_, _, cands), burst, profile, raw_score, masked_score in passed:
+                        class_score = min(raw_score, masked_score)
+                        snr         = profile_snr(profile)
+                        for cand in cands:
+                            idx, band, chunk = cand['idx'], cand['band'], cand['chunk']
+                            if cfg.verbose:
+                                print(f"Score: {cand['score']:.3f}, DM: {cand['dm']:.2f}, CLS: {class_score:.3f}")
+                            npy_path = jpg_path = None
+                            if cfg.save_npy:
+                                if idx not in npy_paths:
+                                    npy_paths[idx] = os.path.join(save_path, f'{block_name}-TS{j:0>2d}-FS{band}-DC{chunk}.npy')
+                                    np.save(npy_paths[idx], dm_images[idx, :, pixels].cpu().numpy())
+                                npy_path = npy_paths[idx]
+                            if cfg.save_plot:
+                                if idx not in base_images:
+                                    base_images[idx] = cv2.cvtColor((images[idx].cpu().numpy() * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+                                snr_label = f'{snr:.2f}' if snr is not None else 'NA'
+                                jpg_path  = os.path.join(save_path, f"{block_name}-TS{j:0>2d}-FS{band}-BX{cand['box_idx']}-DM{cand['dm']:.1f}-SNR{snr_label}.jpg")
+                                plot_candidate(base_images[idx], cand['cx'], cand['cy'], burst, jpg_path, chunk, num_dm_chunks, dm_span, cfg)
+                            if manifest is not None:
+                                toa_sec = cand['toa_samp'] * sample_seconds
+                                record  = {
+                                    **run_meta,
+                                    **block_meta,
+                                    'toa_sec'                     : toa_sec,
+                                    'signal_mjd'                  : block_start_mjd + toa_sec / 86400.0,
+                                    'toa_sample_from_block_start' : cand['toa_samp'] * down_time_rate,
+                                    'toa_sample_from_input_start' : (i - read_prefix_files) * file_leng + cand['toa_samp'] * down_time_rate,
+                                    'slice_index'                 : j,
+                                    'freq_slice'                  : band,
+                                    'dm_chunk'                    : chunk,
+                                    'box_idx'                     : cand['box_idx'],
+                                    'cx'                          : cand['cx'],
+                                    'cy'                          : cand['cy'],
+                                    'dm'                          : cand['dm'],
+                                    'det_score'                   : cand['score'],
+                                    'class_score'                 : float(class_score),
+                                    'class_score_raw'             : float(raw_score),
+                                    'class_score_masked'          : float(masked_score),
+                                    'snr'                         : snr,
+                                    'dm_chunk_start'              : float(cfg.dm_min + chunk * dm_span),
+                                    'dm_chunk_stop'               : float(cfg.dm_min + (chunk + 1) * dm_span),
+                                    'jpg_path'                    : jpg_path,
+                                    'npy_path'                    : npy_path,
                                 }
-                                manifest_stream.write(
-                                    json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-                                )
-                    del new_burst, burst_batch
-
-                del img_batch_flat, img_batch, slice_data
-
-            del new_data_t, new_data, raw_data
+                                manifest.write(json.dumps(record, ensure_ascii=False) + '\n')
 # fmt: on

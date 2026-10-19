@@ -77,6 +77,7 @@ shards_*/
 /search_pipeline/d-dm-time-predown-*.py
 /search_pipeline/d-dm-time-*.py
 /search_pipeline/d-center-binary-gate-*.py
+/search_pipeline/d-center-binary-core-old.py
 /binary_classification/nenufar_eval_*/
 /binary_classification/resolution_eval_*/
 /output/

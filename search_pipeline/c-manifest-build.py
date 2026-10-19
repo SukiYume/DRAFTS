@@ -12,7 +12,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional
 
 
 DEFAULT_DATA_PATHS = [
@@ -21,61 +21,45 @@ DEFAULT_DATA_PATHS = [
 DEFAULT_OUTPUT = "/path/to/observations/CRAFTS/task_manifest_zd202x_1_1_2bit.json"
 
 
-def organize_file_lists(
-    data_path: str, beam_filter: Optional[str] = None
-) -> List[Tuple[str, List[str], dict]]:
-    result   = []
+# 文件名含这些标记的 FITS 不参与搜索。
+EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
+
+
+def organize_file_lists(data_path, beam_filter=None):
+    """按 source/date/beam 聚合 data_path 下的 FITS；目录内没有 FITS 时逐个子目录递归。"""
+
     path     = Path(data_path)
-    all_fits = sorted(
-        [
-            f.name
-            for f in path.iterdir()
-            if f.name.endswith(".fits")
-            and not f.name.startswith(".")
-            and "_N_" not in f.name
-            and "_W_" not in f.name
-            and "_F_" not in f.name
-        ]
-    )
+    all_fits = sorted(item.name for item in path.iterdir()
+                      if item.is_file() and item.suffix == '.fits' and not item.name.startswith('.')
+                      and not any(tag in item.name for tag in EXCLUDED_NAME_TAGS))
+    if not all_fits:
+        subdirs = sorted(item for item in path.iterdir() if item.is_dir())
+        return [task for subdir in subdirs for task in organize_file_lists(subdir, beam_filter)]
 
-    if all_fits:
-        beam_match = {f: re.search(r"-(M\d{2})_", f) for f in all_fits}
-        skipped    = [f for f, m in beam_match.items() if m is None]
-        if skipped:
-            print(
-                f"[organize] {path}: skipped {len(skipped)} fits without -Mxx_ beam tag"
-            )
-        all_fits = [f for f in all_fits if beam_match[f] is not None]
-        beams    = sorted({beam_match[f].group(1) for f in all_fits})
-        if beam_filter and beam_filter != "all":
-            beams = [beam_filter] if beam_filter in beams else []
+    beam_match = {name: re.search(r'-(M\d{2})_', name) for name in all_fits}
+    all_fits   = [name for name in all_fits if beam_match[name]]
+    if len(all_fits) < len(beam_match):
+        print(f'[organize] {path}: 跳过 {len(beam_match) - len(all_fits)} 个无 -Mxx_ beam 标识的 FITS')
+    beams = sorted({beam_match[name].group(1) for name in all_fits})
+    if beam_filter and beam_filter != 'all':
+        beams = [beam_filter] if beam_filter in beams else []
+    # all_fits 已按文件名排序，各 beam 的文件列表保持该顺序。
+    source, date = path.parent.name, path.name
 
-        date_name   = path.name
-        source_name = path.parent.name
-        for beam in beams:
-            beam_files = sorted([str(path / f) for f in all_fits if beam in f])
-            if beam_files:
-                info       = {"source": source_name, "date": date_name, "beam": beam}
-                identifier = f"{source_name}_{date_name}_{beam}"
-                result.append((identifier, beam_files, info))
-    else:
-        subdirs = sorted([d for d in path.iterdir() if d.is_dir()])
-        for subdir in subdirs:
-            result.extend(organize_file_lists(str(subdir), beam_filter))
-
-    return result
+    return [(f'{source}_{date}_{beam}', [str(path / name) for name in all_fits if beam in name],
+             {'source': source, 'date': date, 'beam': beam}) for beam in beams]
 
 
-def organize_file_lists_from_roots(
-    data_paths: List[str], beam_filter: Optional[str] = None
-) -> List[Tuple[str, List[str], dict]]:
-    result = []
+def organize_file_lists_from_roots(data_paths, beam_filter=None):
+    """从多个数据根收集任务；identifier 加数据根名称前缀，info 记录 root。"""
+
+    tasks = []
     for data_path in data_paths:
-        root_label = Path(data_path).name
-        for identifier, files, info in organize_file_lists(data_path, beam_filter):
-            info = {**info, "root": root_label}
-            result.append((f"{root_label}_{identifier}", files, info))
-    return result
+        root   = Path(data_path).name
+        tasks += [(f'{root}_{identifier}', files, {**info, 'root': root})
+                  for identifier, files, info in organize_file_lists(data_path, beam_filter)]
+
+    return tasks
 
 
 def write_manifest(

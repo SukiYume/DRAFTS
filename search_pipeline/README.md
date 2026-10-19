@@ -23,8 +23,8 @@
 
 | 文件或目录 | 作用 |
 |---|---|
-| `d-center-binary-gate.py` | 两阶段盲搜调度入口：组织 FITS、section 切分、加载模型、断点日志，并使用物理 DM 与动态 RFI 配置调用 core。 |
-| `d-center-binary-core.py` | 原始时间/频率分辨率 GPU 两阶段盲搜核心：细通道消色散、下采样、DM-time 图、CenterNet 检测、candidate cutout、binary 分类和保存。 |
+| `d-center-binary-gate.py` | 两阶段盲搜调度入口：组织 FITS、section 切分、加载模型、断点日志，并使用物理 DM 与 RFI 配置调用 core。 |
+| `d-center-binary-core.py` | 原始时间/频率分辨率 GPU 两阶段盲搜核心：RFI 掩码、细通道消色散、下采样、DM-time 图、CenterNet 检测、candidate cutout、binary 分类和保存。 |
 | `d-dm-time.py` | GPU fixed-DM：原始整数上传、细通道消色散后平均、多尺度零拷贝分类、短文件窗口补齐。 |
 | `search_xzdata/` | 可复用的 `.fits.xz` fixed-DM 控制器；目标专用 preset 和 manifest 仅保存在本地。 |
 | `t-blind-section.py` | 命令行式盲搜 section wrapper。 |
@@ -118,25 +118,23 @@ M01，`all` 跑全部 beam。
 
 ### 望远镜、频段与固定通道选择
 
-当前 runtime 面向 FAST L 波段 PSRFITS。频率轴本身由 `OBSFREQ`、`OBSBW` 和
-`NCHAN` 读取，检测输入固定下采样为 512 个通道；但消色散检测还沿用了针对
-4096-channel FAST 数据设定的固定有效通道段 `[10, 650)` 与 `[820, 4050)`，并按
-`NCHAN/4096` 缩放索引。对标称 1000–1500 MHz/4096-channel 数据，这约对应
-1001.2–1079.3 MHz 与 1100.1–1494.3 MHz。二分类 cutout 仍使用 full-frequency
-数据。
+当前 runtime 面向 FAST L 波段 PSRFITS。频率轴由 `OBSFREQ`、`OBSBW` 和 `NCHAN`
+读取。消色散使用全部细通道，低 / 高半带按频带中点二分；坏频段不再用固定通道段排除，
+而是由每个输入窗口的 entropy 频率掩码自动屏蔽。检测图与 binary cutout 统一平均为
+512 个 coarse channel。
 
-用于其他望远镜、接收机频段、频率轴方向或坏频段配置时，先按目标观测修改
-`d-center-binary-core.py::_build_dedispersion_cache()` 的 `index_array`，再用已知
-脉冲和注入基准验证召回、DM/TOA 误差；`NCHAN` 还必须能整除到 512 通道。
+用于其他望远镜、接收机频段或频率轴方向时，先用已知脉冲和注入基准验证召回、
+DM/TOA 误差与 RFI 掩码比例；`NCHAN` 必须是 512 的正整数倍。
 
 ### 损坏 FITS 的连续搜索策略
 
 `d-center-binary-gate.py` 按文件容错：某个 FITS 读取失败时，把异常写到与 completed
-log 同名前缀的 `*_bad_fits.log`，以相同 shape 的随机噪声替换该文件，并继续搜索后续
-FITS。`process_fits_list()` 遍历完成后，gate 将整个 section 写入 completed log。
+log 同名前缀的 `*_bad_fits.log`，该文件按补齐段处理并继续搜索后续 FITS：补齐段不参与
+RFI 统计，内容按通道从本窗口未被零 DM 判坏的真实采样中随机抽取，电平与带通和真实数据
+一致。`process_fits_list()` 遍历完成后，gate 将整个 section 写入 completed log。
 
-随机替换覆盖的窗口不含真实观测内容。归档结果时一并检查 `*_bad_fits.log`；修复原
-FITS 后，可清理该 section 的完成记录及对应输出并重跑。
+补齐段不含真实观测内容。归档结果时一并检查 `*_bad_fits.log`；修复原 FITS 后，可清理
+该 section 的完成记录及对应输出并重跑。
 
 ## 生产盲搜数据流
 
@@ -145,11 +143,12 @@ FITS 后，可清理该 section 的完成记录及对应输出并重跑。
 1. gate 从 task manifest 或 `data_paths` 得到按 source/date/beam 排序的 FITS 列表，并按
    `section_num` 分配任务。单个连续观测跨 section 时会依据物理 DM 网格自动补齐前、后
    色散读取余量；重叠文件只提供上下文。
-2. CPU 读取当前滑动窗口。常规多偏振 FITS 在解码时合并前两路偏振，2-bit FITS 按 packed
-   格式解码。缓存以 `uint16` 保存原始时间和频率采样。
+2. CPU 只读取当前滑动窗口的原始整数：8-bit 只取合成总强度要用的偏振，2-bit 保持 packed 格式。
+   上传后在 GPU 上解包，并按 `NPOL`/`POL_TYPE` 合成 `uint16` 总强度（单偏振或 IQUV 取第 0 路，
+   其余取前两路之和），保留原始时间和频率采样。读取与解码代码和 `d-dm-time.py` 完全相同。
 3. `fits_prefetch_workers` 个读取线程同时准备当前窗口和后续文件。GPU 计算与下一批 FITS
-   读取可以重叠，滑动窗口缓存让相邻窗口复用已解码文件。
-4. 每个原始分辨率窗口上传 GPU 一次。动态 RFI、细通道消色散、时间下采样、`NCHAN → 512`
+   读取可以重叠；主机缓存保存原始整数，与上一窗口重叠的文件在显存内前移复用，不再上传和解码。
+4. 每个原始分辨率窗口上传 GPU 一次。RFI 掩码、细通道消色散、时间下采样、`NCHAN → 512`
    频率平均、DM-time 归一化和 CenterNet 检测都在 GPU 上完成。
 5. detector 候选按 `classifier_batch_size` 生成消色散时频 cutout，并交给 binary 分类器。
    精确共享同一起始采样和细通道时移的候选复用 cutout。
@@ -159,20 +158,26 @@ FITS 后，可清理该 section 的完成记录及对应输出并重跑。
 CuPy 与 PyTorch 通过 DLPack 共享 GPU 缓冲。DM-time 图、binary cutout 与模型输入保持在
 显存中，批量大小限制单个时间片的峰值显存占用。
 
-前缀和缓冲按 `prefix_channel_chunk` 个细通道分块复用，默认值为 `512`；原始输入和
-三幅 DM-time 输出保持完整精度。转置 kernel 的时间维使用 `grid.x`，通道维使用
+窗口和缓冲按 `prefix_channel_chunk` 个细通道分块复用，默认值为 `512`；原始输入和
+三幅 DM-time 输出保持完整精度。窗口和 kernel 的时间维使用 `grid.x`，通道维使用
 `grid.y`，以支持超过 65535 个时间 tile 的长输入。
 
-末尾短 FITS 的输出长度向上补齐至 `block_size` 的整数倍，原始输入复用现有随机噪声
-补齐逻辑。例如 8960 点补齐为 12288 点后，按起点 0、4096、8192 的三个常规窗口处理；
-切片、时间坐标、NPY 保存和 manifest 字段沿用统一流程。
+末尾短 FITS 的输出长度向上补齐至 `block_size` 的整数倍，原始输入的缺口按上述补齐段
+规则从真实采样中抽取。例如 8960 点补齐为 12288 点后，按起点 0、4096、8192 的三个常规
+窗口处理；切片、时间坐标、NPY 保存和 manifest 字段沿用统一流程。
 
 `fits_prefetch_workers=1` 使用单读取线程；更大的值会增加并行读取数和后续文件预取深度。
 每个搜索进程拥有独立的预取池和主机缓存。多 GPU 或多 worker 运行时，应结合存储吞吐、
 主机内存和 GPU 处理速度选择该值，默认值为 `2`。
 
 RFI 统计时间分辨率固定为 393.216 us（49.152 us 数据每 8 点、98.304 us 数据每 4 点），
-频率轴固定汇总为 512 个 coarse channels。该统计分辨率独立于 detector 使用的
+频率轴固定汇总为 512 个 coarse channels。统计矩阵与消色散输入都按 (x + p) / (通道均值 + p)
+做带通归一化，p 为合成总强度时相加的偏振数，即在单偏振量级上全局 +1（同 binary 预处理），
+避免通道均值接近 0 时被放大。逐时间格通道中位数平滑约 25 ms 后高于其中位数
+`rfi_active_sigma` 倍稳健标准差（1.4826 MAD；RFI 的 `*_sigma` 参数都用这一约定）的
+宽带活跃时间格（如 LPT 脉冲）不参与通道均值和 entropy 统计，
+数据本身不屏蔽；entropy 在压缩到最多 `rfi_entropy_max_time_bins` 点与不压缩两种时间尺度上
+各判一次，任一判坏即屏蔽，分别针对缓慢漂移的窄带线和毫秒周期的脉冲雷达。该统计分辨率独立于 detector 使用的
 `time_factor`。`NCHAN` 可以是 512 的任意正整数倍；GPU 消色散完成后统一平均为 512
 通道。`OBSBW < 0` 的 FITS 会在解码时翻转为升频序。
 
@@ -241,8 +246,6 @@ process_config = ProcessConfig(
     time_factor=8,
     fits_prefetch_workers=2,
     rfi_filter=True,
-    rfi_level_ratio=0.05,
-    rfi_cv_ratio=3.0,
     rfi_zero_dm_filter=True,
     rfi_zero_dm_sigma=8.0,
     rfi_zero_dm_occupancy=0.03,
@@ -292,7 +295,8 @@ process_config = ProcessConfig(
 常规 4096-DM 盲搜写作 `dm_min=0, dm_range=4096, dm_step=1`。
 当搜索区间包含负 DM 时，gate 会根据 FITS 头中的频率范围、`TBIN` 和单文件长度
 自动计算前向、后向 overlap；前置 FITS 只提供消色散余量，不会被重复搜索。观测
-起点确实缺少前置数据时使用噪声补齐，不会复制首个 FITS 形成周期性伪结构。
+起点确实缺少前置数据时，缺口作为补齐段从本窗口真实采样中随机抽取，不会复制首个 FITS
+形成周期性伪结构。
 
 `c-manifest-build.py` 接受重复的 `--data-path`，可把多个数据根写入同一份清单。生成后
 把 gate 中的 `task_manifest` 指向该 JSON；更换数据集时应重新生成任务清单。
@@ -388,7 +392,6 @@ cut_toa_sec = (signal_mjd - obs_start_mjd) * 86400.0
 config = ProcessConfig(
     DM=273.5,
     prob=0.6,
-    block_size=512,
     section_num=32,
     down_sampling_rate_list=np.array([8]),
 )
@@ -459,8 +462,10 @@ section 编号，候选输出使用 `CalData/<date>/<beam>/<rate>/` 布局。
 现有 FITS/绘图依赖。原始输入及重叠文件缓存保存在 GPU，显存需求随文件长度、通道数、
 DM 读取余量和并发进程数增加。
 
-CPU 负责读取原始整数 FITS。8-bit 偏振合并、2-bit 解包均在 GPU 完成；输入缓存使用
-uint16。融合 CUDA kernel 按细频率通道的原始采样时移取值，再完成时间和频率平均。
+CPU 负责读取原始整数 FITS。8-bit 偏振合并、2-bit 解包均在 GPU 完成，读取与解码代码和
+`d-center-binary-core.py` 完全相同：总强度按 `NPOL`/`POL_TYPE` 合成（单偏振或 IQUV 取第 0 路，
+其余取前两路之和），输入缓存使用 uint16。融合 CUDA kernel 按细频率通道的原始采样时移取值，
+再完成时间和频率平均，并除以合成的偏振数得到单偏振量级。
 多倍率搜索对每个输入块只执行一次消色散，公共时间平均倍率取所有倍率的最大公约数。
 各倍率从公共 512 通道数据继续做整数倍时间平均，并在独立缓冲中预处理和分类。
 CuPy 输出通过 DLPack 零拷贝送入 PyTorch，GPU 按图完成基线归一化、5/95% 分位截断和
@@ -579,7 +584,7 @@ benchmark 结果依赖存储、进程并发、FITS 数据布局和 GPU，报告�
 |---|---|
 | 提交器无法读取 section 数量 | 确认入口脚本主配置中只包含一个字面量 `section_num = N,`。 |
 | 并发运行时 GPU OOM | 降低 `--workers-per-gpu`；每个并发进程都会独立加载模型和工作数据。 |
-| `Unknown detector_type` | 检查是否为 `centernet_conv_tiny` 或 `centernet_conv_small`。 |
+| 加载 detector 时 `KeyError` | 检查 `detector_type` 是否为 `centernet_conv_tiny` 或 `centernet_conv_small`。 |
 | detector 权重加载失败 | 检查 detector 类型、backbone 和 checkpoint 是否对应。 |
 | classifier 权重加载失败 | 检查 `convnext_tiny` / `convnext_small` 是否与权重一致。 |
 | 找不到 FITS | 检查 `data_path`、文件名中的 `-Mxx_`、`beam_filter` / `--beam`。 |

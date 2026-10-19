@@ -8,7 +8,7 @@ Example, production-like CRAFTS parameters on one local section:
     CUDA_VISIBLE_DEVICES=0 python t-blind-section.py \
         --section 0 --gpu-num 1 \
         --data-path /path/to/observations/source/date \
-        --output-root /path/to/output \
+        --output-root /path/to/outputs/blind \
         --beam M01 \
         --dm-min 0 --dm-range 4096 --dm-step 1 \
         --dm-threshold 10 --block-size 4096 --det-prob 0.45
@@ -154,8 +154,10 @@ def main():
             model,
             class_model,
             process_config,
-            decode_fn      = decode_fn,
-            n_search_files = info.get("n_search_files"),
+            decode_fn       = decode_fn,
+            n_search_files  = info.get("n_search_files"),
+            task_identifier = identifier,
+            task_info       = info,
         )
         print(f"[Run] done {identifier}", flush=True)
 

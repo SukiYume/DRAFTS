@@ -330,7 +330,6 @@ model = predown.load_binary_classifier(
 config = predown.ProcessConfig(
     DM=dm,
     prob=prob,
-    block_size=512,
     classifier_batch_size=32,
     fits_prefetch_workers=2,
     down_sampling_rate_list=rates,

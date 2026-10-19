@@ -2,10 +2,10 @@
 """原始分辨率 GPU 两阶段搜索的 gate / 调度入口。
 
 职责：
-  1. 解析数据路径（支持 source/date/ 直接含 FITS 或 source/ 含多个 date 子目录）
+  1. 解析数据路径（支持 source/date/ 直接含 FITS 或 source/ 含多个 date 子目录），或读取预构建任务清单
   2. 按 source/date/beam 聚合后切片分配给当前 section
   3. 加载 CenterNet detector 和 binary 分类器
-  4. 调用 :mod:`d-center-binary-core.py` 完成动态 RFI、细通道消色散和两阶段推理
+  4. 调用 :mod:`d-center-binary-core.py` 完成 RFI 掩码、原始分辨率消色散和两阶段推理
   5. 维护 ``processing_log.txt`` 实现任务级断点续跑
 
 DM 参数均为真实物理量。默认盲搜区间为 ``[0, 4096)`` pc cm^-3，步长为
@@ -16,238 +16,158 @@ Usage:
   # PBS 生产运行使用 s-pbsspt.py；提交器按 section_num 分配全部 section。
 """
 
-import importlib.util
-import json
-import os
-import re
-import shutil
-import sys
+import os, re, sys, json, shutil, traceback, importlib.util
 from pathlib import Path
-from typing import List, Optional, Tuple
 
-import numpy as np
 import torch
-
-from binary_model import build_binary_model
-
 torch.set_num_threads(4)
 torch.set_num_interop_threads(1)
 
+from binary_model import build_binary_model
+from centernet_eval import decode_centernet_outputs
+from centernet_model import build_centernet_model
 
-# ---------------------------------------------------------------------------
-# 加载 core（文件名带短横线，需要 importlib spec_from_file_location）
-# ---------------------------------------------------------------------------
+# 1. 加载 core --------------------------------------------------------------------------------
 
+# 文件名带短横线，只能按路径加载；注册到 sys.modules，按模块名查找（pickle、dataclass 等）时能找到它。
 BASE_DIR  = os.path.dirname(os.path.abspath(__file__))
-CORE_PATH = os.path.join(BASE_DIR, "d-center-binary-core.py")
-spec      = importlib.util.spec_from_file_location("d_center_binary_core", CORE_PATH)
-if spec is None or spec.loader is None:
-    raise ImportError(f"Unable to load core module from {CORE_PATH}")
-core = importlib.util.module_from_spec(spec)
-sys.modules["d_center_binary_core"] = core
+CORE_PATH = os.path.join(BASE_DIR, 'd-center-binary-core.py')
+spec      = importlib.util.spec_from_file_location('d_center_binary_core', CORE_PATH)
+core      = importlib.util.module_from_spec(spec)
+sys.modules['d_center_binary_core'] = core
 spec.loader.exec_module(core)
 
-ProcessConfig              = core.ProcessConfig
-process_fits_list          = core.process_fits_list
-compute_dispersion_margins = core.compute_dispersion_margins
-device                     = core.device
+# t-blind-section.py 等 wrapper 经 gate 使用这两个 core 入口。
+ProcessConfig     = core.ProcessConfig
+process_fits_list = core.process_fits_list
 
+# 2. 模型加载 ---------------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 模型加载：CenterNet → 统一返回 (model, decode_fn)
-# ---------------------------------------------------------------------------
-
+# detector 名称 → CenterNet backbone。
 CENTERNET_BACKBONES = {
-    "centernet_conv_tiny": "convnext_tiny",
-    "centernet_conv_small": "convnext_small",
+    'centernet_conv_tiny' : 'convnext_tiny',
+    'centernet_conv_small': 'convnext_small',
 }
-VALID_DETECTORS = " / ".join(CENTERNET_BACKBONES)
-
-
-def _load_checkpoint(ckpt_path):
-    """兼容纯 state_dict、EMA checkpoint 和 DataParallel 前缀。"""
-    try:
-        state = torch.load(ckpt_path, map_location=device, weights_only=False)
-    except TypeError:
-        state = torch.load(ckpt_path, map_location=device)
-    if isinstance(state, dict) and "ema_state_dict" in state:
-        state = state["ema_state_dict"]
-    elif isinstance(state, dict) and "model_state_dict" in state:
-        state = state["model_state_dict"]
-    if isinstance(state, dict):
-        state = {key.removeprefix("module."): value for key, value in state.items()}
-    return state
 
 
 def _load_eval_model(model, ckpt_path):
-    """加载权重并切换到 GPU eval 模式。"""
-    model.load_state_dict(_load_checkpoint(ckpt_path), strict=True)
-    return model.to(device).eval()
+    """加载权重并切换到 GPU eval 模式；兼容纯 state_dict、EMA checkpoint 和 DataParallel 的 ``module.`` 前缀。"""
+
+    try:
+        state = torch.load(ckpt_path, map_location=core.device, weights_only=False)
+    except TypeError:  # torch < 1.13 没有 weights_only 参数
+        state = torch.load(ckpt_path, map_location=core.device)
+    state = state.get('ema_state_dict', state.get('model_state_dict', state))
+    state = {key.removeprefix('module.'): value for key, value in state.items()}
+    model.load_state_dict(state, strict=True)
+
+    return model.to(core.device).eval()
 
 
 def load_detector(detector_type, ckpt_path):
-    """构建 CenterNet detector，加载权重并返回原生中心点解码函数。"""
-    name = detector_type.lower()
-    if name in CENTERNET_BACKBONES:
-        from centernet_eval import decode_centernet_outputs
-        from centernet_model import build_centernet_model
+    """构建 CenterNet detector 并加载权重，返回 ``(model, decode_fn)``。"""
 
-        model = build_centernet_model(
-            backbone   = CENTERNET_BACKBONES[name],
-            pretrained = False,
-            head_ch    = 128,
-        )
-        return _load_eval_model(model, ckpt_path), decode_centernet_outputs
-    raise ValueError(
-        f"Unknown detector_type {detector_type!r}; valid: {VALID_DETECTORS}"
-    )
+    model = build_centernet_model(backbone=CENTERNET_BACKBONES[detector_type.lower()], pretrained=False, head_ch=128)
+
+    return _load_eval_model(model, ckpt_path), decode_centernet_outputs
 
 
-def load_binary_classifier(
-    ckpt_path,
-    model_type="ConvNeXtNet",
-    model_name="convnext_tiny",
-    num_classes=2,
-    dropout=0.5,
-):
-    """构建 binary 分类器并加载权重。"""
-    model = build_binary_model(
-        model_type  = model_type,
-        model_name  = model_name,
-        num_classes = num_classes,
-        pretrained  = False,
-        dropout     = dropout,
-    )
+def load_binary_classifier(ckpt_path, model_type='ConvNeXtNet', model_name='convnext_tiny'):
+    """构建 2 类 binary 分类器并加载权重。"""
+
+    model = build_binary_model(model_type=model_type, model_name=model_name, num_classes=2, pretrained=False)
+
     return _load_eval_model(model, ckpt_path)
 
+# 3. 任务聚合与 section 分配 --------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 路径聚合 + 多 section 分配
-# ---------------------------------------------------------------------------
+# 任务为 (identifier, 按文件名排序的 FITS 路径列表, info)；info 含 source / date / beam（多数据根时还有 root），
+# 决定输出目录。聚合规则与 c-manifest-build.py 一致，扫描目录与读取清单得到相同的任务。
+
+# 文件名含这些标记的 FITS 不参与搜索。
+EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
 
 
-def organize_file_lists(
-    data_path: str, beam_filter: Optional[str] = None
-) -> List[Tuple[str, List[str], dict]]:
-    """按 source/date/beam 聚合 FITS 文件列表。"""
-    result   = []
+def organize_file_lists(data_path, beam_filter=None):
+    """按 source/date/beam 聚合 data_path 下的 FITS；目录内没有 FITS 时逐个子目录递归。"""
+
     path     = Path(data_path)
-    all_fits = sorted(
-        [
-            item.name
-            for item in path.iterdir()
-            if item.is_file()
-            and item.suffix == ".fits"
-            and not item.name.startswith(".")
-            and "_N_" not in item.name
-            and "_W_" not in item.name
-            and "_F_" not in item.name
-        ]
-    )
+    all_fits = sorted(item.name for item in path.iterdir()
+                      if item.is_file() and item.suffix == '.fits' and not item.name.startswith('.')
+                      and not any(tag in item.name for tag in EXCLUDED_NAME_TAGS))
+    if not all_fits:
+        subdirs = sorted(item for item in path.iterdir() if item.is_dir())
+        return [task for subdir in subdirs for task in organize_file_lists(subdir, beam_filter)]
 
-    if all_fits:
-        beam_match = {name: re.search(r"-(M\d{2})_", name) for name in all_fits}
-        skipped    = [name for name, match in beam_match.items() if match is None]
-        if skipped:
-            print(f"[organize] {path}: 跳过 {len(skipped)} 个无 -Mxx_ beam 标识的 FITS")
-        all_fits = [name for name in all_fits if beam_match[name] is not None]
-        beams    = np.unique([beam_match[name].group(1) for name in all_fits]).tolist()
-        if beam_filter and beam_filter != "all":
-            beams = [beam_filter] if beam_filter in beams else []
+    beam_match = {name: re.search(r'-(M\d{2})_', name) for name in all_fits}
+    all_fits   = [name for name in all_fits if beam_match[name]]
+    if len(all_fits) < len(beam_match):
+        print(f'[organize] {path}: 跳过 {len(beam_match) - len(all_fits)} 个无 -Mxx_ beam 标识的 FITS')
+    beams = sorted({beam_match[name].group(1) for name in all_fits})
+    if beam_filter and beam_filter != 'all':
+        beams = [beam_filter] if beam_filter in beams else []
+    # all_fits 已按文件名排序，各 beam 的文件列表保持该顺序。
+    source, date = path.parent.name, path.name
 
-        date_name   = path.name
-        source_name = path.parent.name
-        for beam in beams:
-            beam_files = sorted([str(path / name) for name in all_fits if beam in name])
-            if beam_files:
-                info       = {"source": source_name, "date": date_name, "beam": beam}
-                identifier = f"{source_name}_{date_name}_{beam}"
-                result.append((identifier, beam_files, info))
-    else:
-        for subdir in sorted([item for item in path.iterdir() if item.is_dir()]):
-            result.extend(organize_file_lists(str(subdir), beam_filter))
-
-    return result
+    return [(f'{source}_{date}_{beam}', [str(path / name) for name in all_fits if beam in name],
+             {'source': source, 'date': date, 'beam': beam}) for beam in beams]
 
 
-def organize_file_lists_from_roots(
-    data_paths: List[str], beam_filter: Optional[str] = None
-) -> List[Tuple[str, List[str], dict]]:
-    """从多个数据根收集任务，并把输入根名称写入任务元数据。"""
-    result = []
+def organize_file_lists_from_roots(data_paths, beam_filter=None):
+    """从多个数据根收集任务；identifier 加数据根名称前缀，info 记录 root。"""
+
+    tasks = []
     for data_path in data_paths:
-        root_label = Path(data_path).name
-        for identifier, files, info in organize_file_lists(data_path, beam_filter):
-            info = {**info, "root": root_label}
-            result.append((f"{root_label}_{identifier}", files, info))
-    return result
+        root   = Path(data_path).name
+        tasks += [(f'{root}_{identifier}', files, {**info, 'root': root})
+                  for identifier, files, info in organize_file_lists(data_path, beam_filter)]
+
+    return tasks
 
 
-def load_file_lists_from_manifest(
-    manifest_path: str,
-) -> List[Tuple[str, List[str], dict]]:
-    """读取 :mod:`c-manifest-build.py` 生成的任务清单。"""
-    with open(manifest_path, "r", encoding="utf-8") as stream:
+def load_file_lists_from_manifest(manifest_path):
+    """读取 c-manifest-build.py 生成的任务清单（``{"tasks": [...]}`` 或任务列表）。"""
+
+    with open(manifest_path, encoding='utf-8') as stream:
         payload = json.load(stream)
+    tasks = payload['tasks'] if isinstance(payload, dict) else payload
 
-    tasks  = payload.get("tasks", payload) if isinstance(payload, dict) else payload
-    result = []
-    for index, task in enumerate(tasks):
-        try:
-            identifier = task["identifier"]
-            files      = task["files"]
-            info       = task.get("info", {})
-        except (TypeError, KeyError) as exc:
-            raise ValueError(
-                f"Invalid manifest task at index {index}: {task!r}"
-            ) from exc
-        result.append((identifier, files, info))
-    return result
+    return [(task['identifier'], task['files'], task['info']) for task in tasks]
 
 
 def distribute_file_lists(file_lists, section_num, section, process_config):
-    """为 section 分配任务，并为负/正 DM 补足前、后读取余量。"""
+    """为当前 section 分配任务（签名与 d-dm-time*.py 一致）。
+
+    多个任务按序号轮流分配。只有一个任务时把文件按连续区间切成 section_num 段，每段前后补上负 / 正 DM 的
+    色散读取余量；info 记录 n_search_files（本段搜索的文件数）与 read_prefix_files（开头只作余量的文件数）。
+    """
+
     if section_num <= 0:
-        raise ValueError(f"section_num={section_num} 必须大于 0")
-    if section < 0 or section >= section_num:
-        raise ValueError(f"section={section} 必须位于 [0, {section_num})")
-    if len(file_lists) == 1:
-        identifier, fits_list, info = file_lists[0]
-        section_size = (len(fits_list) + section_num - 1) // section_num
-        start_idx    = section * section_size
-        end_idx      = (section + 1) * section_size
-        n_search     = len(fits_list[start_idx:end_idx])
-        if n_search == 0:
-            return []
-        pre_overlap, post_overlap = compute_dispersion_margins(
-            fits_list[0],
-            process_config,
-        )
-        read_start        = max(0, start_idx - pre_overlap)
-        real_prefix_files = start_idx - read_start
-        sub_fits          = fits_list[read_start : end_idx + post_overlap]
-        info              = {
-            **info,
-            "n_search_files": n_search,
-            "read_prefix_files": real_prefix_files,
-        }
-        return [(f"{identifier}_section{section}", sub_fits, info)]
+        raise ValueError(f'section_num={section_num} 必须大于 0')
+    if not 0 <= section < section_num:
+        raise ValueError(f'section={section} 必须位于 [0, {section_num})')
+    if len(file_lists) != 1:
+        return [task for index, task in enumerate(file_lists) if index % section_num == section]
 
-    return [
-        (identifier, fits_list, info)
-        for index, (identifier, fits_list, info) in enumerate(file_lists)
-        if index % section_num == section
-    ]
+    identifier, fits_list, info = file_lists[0]
+    section_size = -(-len(fits_list) // section_num)
+    start, stop  = section * section_size, (section + 1) * section_size
+    n_search     = len(fits_list[start:stop])
+    if n_search == 0: return []
+    pre_files, post_files = core.compute_dispersion_margins(fits_list[0], process_config)
+    read_start            = max(0, start - pre_files)
+    task_info             = {**info, 'n_search_files': n_search, 'read_prefix_files': start - read_start}
 
+    return [(f'{identifier}_section{section}', fits_list[read_start:stop + post_files], task_info)]
 
-# ---------------------------------------------------------------------------
-# 主入口
-# ---------------------------------------------------------------------------
+# 4. 主入口 -----------------------------------------------------------------------------------
 
-if __name__ == "__main__":
+if __name__ == '__main__':
+
     section = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 
-    # 盲搜默认区间：[0, 4096) pc cm^-3，共 4096 个 trial、4 张 DM-time 图。
+    # 盲搜默认区间 [0, 4096) pc cm^-3：4096 个 trial、4 张 DM-time 图。
+    # s-pbsspt.py 用正则读取这里唯一的字面量 "section_num = N,"，修改时保持该写法。
     process_config = ProcessConfig(
         dm_min                = 0,
         dm_range              = 4096,
@@ -259,127 +179,80 @@ if __name__ == "__main__":
         time_factor           = 8,
         fits_prefetch_workers = 2,
         rfi_filter            = True,
-        rfi_level_ratio       = 0.05,
-        rfi_cv_ratio          = 3.0,
         rfi_zero_dm_filter    = True,
         rfi_zero_dm_sigma     = 8.0,
         rfi_zero_dm_occupancy = 0.03,
     )
 
-    # ---- 检测模型（默认使用 v10 CenterNet ConvNeXt Tiny）----
-    DETECTOR_TYPE = "centernet_conv_tiny"
-    DETECTOR_CKPT = "./models/object_best_model_centernet_conv_tiny_ema_v10.pth"
-    model, decode_fn = load_detector(DETECTOR_TYPE, DETECTOR_CKPT)
-    print(f"[Model] detector={DETECTOR_TYPE}  ckpt={DETECTOR_CKPT}")
+    # 模型：v10 CenterNet ConvNeXt Tiny detector + ConvNeXt Small binary 分类器。
+    detector_type   = 'centernet_conv_tiny'
+    detector_ckpt   = './models/object_best_model_centernet_conv_tiny_ema_v10.pth'
+    classifier_name = 'convnext_small'
+    classifier_ckpt = './models/binary_best_model_conv_small_ema.pth'
 
-    # ---- binary 分类器 ----
-    CLASSIFIER_MODEL_NAME = "convnext_small"
-    CLASSIFIER_CKPT       = "./models/binary_best_model_conv_small_ema.pth"
-    class_model           = load_binary_classifier(
-        CLASSIFIER_CKPT,
-        model_type = "ConvNeXtNet",
-        model_name = CLASSIFIER_MODEL_NAME,
-    )
-    print(f"[Model] classifier ckpt={CLASSIFIER_CKPT}")
-
-    # ---- 路径配置 ----
-    log_file      = "./processing_log.txt"
-    bad_fits_log  = os.path.splitext(log_file)[0] + "_bad_fits.log"
-    task_manifest = "/path/to/observations/CRAFTS/task_manifest.json"
+    # 路径：task_manifest 文件存在时直接读取任务清单，否则扫描 data_paths。单目标运行时设置 data_path（覆盖前两者），例如
+    #   data_path = "/path/to/observations/source/date/"; save_base = "/path/to/observations/"; beam_filter = "M01"
+    log_file      = './processing_log.txt'
+    task_manifest = '/path/to/observations/CRAFTS/task_manifest.json'
     data_path     = None
-    data_paths    = [
-        "/path/to/CRAFTS/",
-    ]
-    save_base   = "/path/to/observations/CRAFTS/"
-    beam_filter = "all"
+    data_paths    = ['/path/to/CRAFTS/']
+    save_base     = '/path/to/observations/CRAFTS/'
+    beam_filter   = 'all'
+    bad_fits_log  = os.path.splitext(log_file)[0] + '_bad_fits.log'
+    if data_path is not None: data_paths, task_manifest = [data_path], None
 
-    # 单目标直接设置 data_path；它会覆盖 data_paths 和 task_manifest。
-    # data_path = '/path/to/observations/source/date/'
-    # save_base = '/path/to/observations/'
-    # beam_filter = 'M01'
-    if data_path is not None:
-        data_paths    = [data_path]
-        task_manifest = None
-
+    # 任务：log_file 中已记录的 identifier 视为完成并跳过。
     completed_tasks = set()
     if os.path.exists(log_file):
-        with open(log_file, "r", encoding="utf-8") as stream:
+        with open(log_file, encoding='utf-8') as stream:
             completed_tasks = {line.strip() for line in stream if line.strip()}
-    print(f"Loaded {len(completed_tasks)} completed tasks from log")
-
+    print(f'Loaded {len(completed_tasks)} completed tasks from log')
     if task_manifest and os.path.exists(task_manifest):
-        print(f"Loading file lists from manifest: {task_manifest}")
+        print(f'Loading file lists from manifest: {task_manifest}')
         all_file_lists = load_file_lists_from_manifest(task_manifest)
     else:
-        print(f"Organizing file lists from {data_paths}")
+        print(f'Organizing file lists from {data_paths}')
         all_file_lists = organize_file_lists_from_roots(data_paths, beam_filter)
-    print(f"Total file lists: {len(all_file_lists)}")
-
-    section_file_lists = distribute_file_lists(
-        all_file_lists,
-        process_config.section_num,
-        section,
-        process_config,
-    )
-    print(f"Section {section} processing {len(section_file_lists)} file lists")
-
+    print(f'Total file lists: {len(all_file_lists)}')
+    section_file_lists = distribute_file_lists(all_file_lists, process_config.section_num, section, process_config)
+    print(f'Section {section} processing {len(section_file_lists)} file lists')
     if section_file_lists:
-        print(f"\nTask Summary for Section {section}:")
+        print(f'\nTask Summary for Section {section}:')
         for identifier, fits_list, _ in section_file_lists:
-            status = "COMPLETED" if identifier in completed_tasks else "PENDING"
-            print(f"  [{status}] {identifier}: {len(fits_list)} files")
+            print(f"  [{'COMPLETED' if identifier in completed_tasks else 'PENDING'}] {identifier}: {len(fits_list)} files")
         print()
+    pending = [task for task in section_file_lists if task[0] not in completed_tasks]
+    if not pending: sys.exit(0)
+
+    # 有待处理任务时才加载模型。
+    model, decode_fn = load_detector(detector_type, detector_ckpt)
+    print(f'[Model] detector={detector_type}  ckpt={detector_ckpt}')
+    class_model = load_binary_classifier(classifier_ckpt, model_name=classifier_name)
+    print(f'[Model] classifier ckpt={classifier_ckpt}')
 
     failures = []
-    for identifier, fits_list, info in section_file_lists:
-        if identifier in completed_tasks:
-            print(f"Skipping completed task: {identifier}")
-            continue
-
-        print(
-            f"\n{'=' * 60}\nProcessing: {identifier}\nFiles: {len(fits_list)}\n{'=' * 60}"
-        )
-        save_path = (
-            str(
-                Path(save_base)
-                / info["source"]
-                / "CentData"
-                / info["date"]
-                / info["beam"],
-            )
-            + os.sep
-        )
-
+    for identifier, fits_list, info in pending:
+        print(f"\n{'=' * 60}\nProcessing: {identifier}\nFiles: {len(fits_list)}\n{'=' * 60}")
+        save_path = str(Path(save_base, info['source'], 'CentData', info['date'], info['beam']))
         try:
-            if info.get("n_search_files") is None and os.path.isdir(save_path):
-                print(f"Cleaning previous beam outputs: {save_path}")
+            # 整个 beam 一次处理时先清掉旧结果；section 切片任务（有 n_search_files）多段共用输出目录，不能清理。
+            if info.get('n_search_files') is None and os.path.isdir(save_path):
+                print(f'Cleaning previous beam outputs: {save_path}')
                 shutil.rmtree(save_path)
-            process_fits_list(
-                fits_list,
-                save_path,
-                model,
-                class_model,
-                process_config,
-                decode_fn       = decode_fn,
-                n_search_files  = info.get("n_search_files"),
-                task_identifier = identifier,
-                task_info       = info,
-                bad_fits_log    = bad_fits_log,
-            )
-            print(f"Successfully processed {identifier}")
-            with open(log_file, "a", encoding="utf-8") as stream:
-                stream.write(f"{identifier}\n")
-            completed_tasks.add(identifier)
-        except Exception as exc:
-            print(f"Error processing {identifier}: {exc}")
-            import traceback
-
+            process_fits_list(fits_list, save_path, model, class_model, process_config, decode_fn=decode_fn,
+                              n_search_files=info.get('n_search_files'), task_identifier=identifier,
+                              task_info=info, bad_fits_log=bad_fits_log)
+            print(f'Successfully processed {identifier}')
+            with open(log_file, 'a', encoding='utf-8') as stream:
+                stream.write(f'{identifier}\n')
+        except Exception as exc:  # 单个任务失败不中断其余任务，最后以非零状态退出
+            print(f'Error processing {identifier}: {exc}')
             traceback.print_exc()
             failures.append((identifier, str(exc)))
 
     if failures:
-        print(f"Failed tasks: {len(failures)}", file=sys.stderr)
+        print(f'Failed tasks: {len(failures)}', file=sys.stderr)
         for identifier, reason in failures:
-            print(f"  {identifier}: {reason}", file=sys.stderr)
+            print(f'  {identifier}: {reason}', file=sys.stderr)
         sys.exit(1)
 # fmt: on
