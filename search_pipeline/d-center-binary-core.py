@@ -6,7 +6,7 @@
      滑动缓存让重叠文件只读一次盘，并预读后续文件
   2. 上传：原始整数上传后在 GPU 上解包并按 NPOL/POL_TYPE 合成 uint16 总强度；与上一 block 重叠的文件在
      显存内前移复用，只上传新文件
-  3. RFI：在 393.216 us × 512 coarse channel 统计矩阵上求通道均值、entropy 频率掩码与零 DM 时间掩码（步骤见
+  3. RFI：在 393.216 us × 512 coarse channel 统计矩阵上求通道均值、entropy 频率掩码与可选的零 DM 时间掩码（步骤见
      ``rfi_channel_mask_gpu`` / ``rfi_zero_dm_mask_gpu``）；坏文件与观测首尾的补齐段不参与统计，内容按通道
      从本窗口干净的真实采样中随机抽取
   4. 消色散：应用均值与掩码后求每个起点的 R 采样窗口和，按细通道整数时移累加，直接输出检测图时间
@@ -85,7 +85,7 @@ class ProcessConfig:
     rfi_active_smooth_bins: int    = 64     # 判定活跃格前逐格通道中位数的平滑格数（≈ 25 ms）
     rfi_entropy_sigma: float       = 13.5   # entropy 偏离中位数（双边）超过该倍数的通道屏蔽；13.5 σ ≈ 20 MAD
     rfi_entropy_max_time_bins: int = 4096   # 慢变尺度 entropy 时间方向压缩到的最多点数；另在不压缩的统计分辨率上再判一次
-    rfi_zero_dm_filter: bool       = True
+    rfi_zero_dm_filter: bool       = False  # 零 DM 时间掩码默认关闭：它会切掉宽于色散延迟的真实宽脉冲（如 LPT）
     rfi_zero_dm_sigma: float       = 8.0    # 零 DM 平均高于中位数的倍数
     rfi_zero_dm_cv_sigma: float    = 3.0    # 单个好通道高于 1 + 该倍数 × CV 记为占用
     rfi_zero_dm_occupancy: float   = 0.03   # 零 DM 判坏还要求占用的好通道达到该占比
@@ -147,6 +147,7 @@ def read_obs_params(file_name, time_factor):
     rfi_down_time_rate = raw_sample_count(RFI_TIME_RESOLUTION_US, 'RFI 统计时间分辨率')
 
 
+# 以下 read_fits_data、_UNPACK_KERNEL、load_fits_file 在 d-center-binary-core.py 与 d-dm-time.py 中逐字相同，修改时两边同步。
 def read_fits_data(file_name):
     """后台线程只读原始整数、不解码，返回 ``(raw, layout)`` 交给 load_fits_file 上传。
 
@@ -469,7 +470,7 @@ def rfi_channel_mask_gpu(raw_data_gpu, valid_bins_gpu, cfg):
     # 不参与通道均值与 entropy 统计，数据本身不屏蔽。阈值不低于中位数，活跃格不超过一半。
     level_gpu        = uniform_filter1d(cp.median(coarse_time_gpu, axis=1), cfg.rfi_active_smooth_bins, mode='nearest')
     active_gpu       = robust_outliers_gpu(level_gpu, cfg.rfi_active_sigma)
-    # 通道均值改在非活跃时间格上求，宽带活跃段（如 LPT 脉冲）不再抬高均值；已归一化矩阵在这些格上的均值即所需缩放。
+    # 通道均值只在非活跃时间格上求，宽带活跃段（如 LPT 脉冲）不会抬高均值；已归一化矩阵在这些格上的均值即所需缩放。
     quiet_gpu        = coarse_time_gpu[~active_gpu]
     scale_gpu        = quiet_gpu.mean(axis=0, dtype=cp.float64).astype(cp.float32)
     quiet_gpu       /= scale_gpu

@@ -21,6 +21,7 @@ DEFAULT_DATA_PATHS = [
 DEFAULT_OUTPUT = "/path/to/observations/CRAFTS/task_manifest_zd202x_1_1_2bit.json"
 
 
+# 以下 EXCLUDED_NAME_TAGS 与两个 organize 函数在 d-center-binary-gate.py、d-dm-time.py、c-manifest-build.py 中逐字相同，修改时同步。
 # 文件名含这些标记的 FITS 不参与搜索。
 EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
 
@@ -51,12 +52,14 @@ def organize_file_lists(data_path, beam_filter=None):
 
 
 def organize_file_lists_from_roots(data_paths, beam_filter=None):
-    """从多个数据根收集任务；identifier 加数据根名称前缀，info 记录 root。"""
+    """从任意层级的输入路径收集任务。输入路径不是 source 或 date 目录时，identifier 加路径名前缀以区分数据根；info 记录
+    root，以及该任务的 FITS 是否直接位于输入路径下（direct_fits，决定唯一的任务能否按文件切分）。"""
 
     tasks = []
     for data_path in data_paths:
         root   = Path(data_path).name
-        tasks += [(f'{root}_{identifier}', files, {**info, 'root': root})
+        tasks += [(identifier if root in (info['source'], info['date']) else f'{root}_{identifier}', files,
+                   {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)})
                   for identifier, files, info in organize_file_lists(data_path, beam_filter)]
 
     return tasks

@@ -100,7 +100,7 @@ def main():
     print(f"[Run] detector={args.detector_type} ckpt={detector_ckpt}", flush=True)
     print(f"[Run] classifier=convnext_small ckpt={classifier_ckpt}", flush=True)
 
-    all_file_lists     = gate.organize_file_lists(args.data_path, args.beam)
+    all_file_lists     = gate.organize_file_lists_from_roots([args.data_path], args.beam)
     section_file_lists = gate.distribute_file_lists(
         all_file_lists,
         process_config.section_num,

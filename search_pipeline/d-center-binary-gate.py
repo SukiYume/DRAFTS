@@ -81,9 +81,10 @@ def load_binary_classifier(ckpt_path, model_type='ConvNeXtNet', model_name='conv
 
 # 3. 任务聚合与 section 分配 --------------------------------------------------------------------
 
-# 任务为 (identifier, 按文件名排序的 FITS 路径列表, info)；info 含 source / date / beam（多数据根时还有 root），
+# 任务为 (identifier, 按文件名排序的 FITS 路径列表, info)；info 含 source / date / beam / root / direct_fits，source、date、beam
 # 决定输出目录。聚合规则与 c-manifest-build.py 一致，扫描目录与读取清单得到相同的任务。
 
+# 以下 EXCLUDED_NAME_TAGS 与两个 organize 函数在 d-center-binary-gate.py、d-dm-time.py、c-manifest-build.py 中逐字相同，修改时同步。
 # 文件名含这些标记的 FITS 不参与搜索。
 EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
 
@@ -114,12 +115,14 @@ def organize_file_lists(data_path, beam_filter=None):
 
 
 def organize_file_lists_from_roots(data_paths, beam_filter=None):
-    """从多个数据根收集任务；identifier 加数据根名称前缀，info 记录 root。"""
+    """从任意层级的输入路径收集任务。输入路径不是 source 或 date 目录时，identifier 加路径名前缀以区分数据根；info 记录
+    root，以及该任务的 FITS 是否直接位于输入路径下（direct_fits，决定唯一的任务能否按文件切分）。"""
 
     tasks = []
     for data_path in data_paths:
         root   = Path(data_path).name
-        tasks += [(f'{root}_{identifier}', files, {**info, 'root': root})
+        tasks += [(identifier if root in (info['source'], info['date']) else f'{root}_{identifier}', files,
+                   {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)})
                   for identifier, files, info in organize_file_lists(data_path, beam_filter)]
 
     return tasks
@@ -138,27 +141,32 @@ def load_file_lists_from_manifest(manifest_path):
 def distribute_file_lists(file_lists, section_num, section, process_config):
     """为当前 section 分配任务（签名与 d-dm-time*.py 一致）。
 
-    多个任务按序号轮流分配。只有一个任务时把文件按连续区间切成 section_num 段，每段前后补上负 / 正 DM 的
-    色散读取余量；info 记录 n_search_files（本段搜索的文件数）与 read_prefix_files（开头只作余量的文件数）。
+    多个任务按文件数均衡地整 beam 分配。只有一个任务、且它的 FITS 直接位于输入路径下时，把文件按连续区间切成 section_num 段，
+    每段前后补上负 / 正 DM 的色散读取余量；identifier 以本段搜索的文件区间结尾，info 记录 n_search_files（本段搜索的
+    文件数）与 read_prefix_files（开头只作余量的文件数）。
     """
 
     if section_num <= 0:
         raise ValueError(f'section_num={section_num} 必须大于 0')
     if not 0 <= section < section_num:
         raise ValueError(f'section={section} 必须位于 [0, {section_num})')
-    if len(file_lists) != 1:
-        return [task for index, task in enumerate(file_lists) if index % section_num == section]
+    if len(file_lists) != 1 or not file_lists[0][2].get('direct_fits'):
+        # 整 beam 分配：按文件数从大到小，依次交给当前文件总数最少的 section；各 section 由同一份任务列表算出相同结果。
+        loads, owner = [0] * section_num, {}
+        for index in sorted(range(len(file_lists)), key=lambda i: -len(file_lists[i][1])):
+            owner[index]         = loads.index(min(loads))
+            loads[owner[index]] += len(file_lists[index][1])
+        return [task for index, task in enumerate(file_lists) if owner[index] == section]
 
     identifier, fits_list, info = file_lists[0]
     section_size = -(-len(fits_list) // section_num)
-    start, stop  = section * section_size, (section + 1) * section_size
-    n_search     = len(fits_list[start:stop])
-    if n_search == 0: return []
+    start, stop  = section * section_size, min((section + 1) * section_size, len(fits_list))
+    if start >= stop: return []
     pre_files, post_files = core.compute_dispersion_margins(fits_list[0], process_config)
     read_start            = max(0, start - pre_files)
-    task_info             = {**info, 'n_search_files': n_search, 'read_prefix_files': start - read_start}
+    task_info             = {**info, 'n_search_files': stop - start, 'read_prefix_files': start - read_start}
 
-    return [(f'{identifier}_section{section}', fits_list[read_start:stop + post_files], task_info)]
+    return [(f'{identifier}_files{start:04d}-{stop - 1:04d}', fits_list[read_start:stop + post_files], task_info)]
 
 # 4. 主入口 -----------------------------------------------------------------------------------
 
@@ -179,9 +187,6 @@ if __name__ == '__main__':
         time_factor           = 8,
         fits_prefetch_workers = 2,
         rfi_filter            = True,
-        rfi_zero_dm_filter    = True,
-        rfi_zero_dm_sigma     = 8.0,
-        rfi_zero_dm_occupancy = 0.03,
     )
 
     # 模型：v10 CenterNet ConvNeXt Tiny detector + ConvNeXt Small binary 分类器。
@@ -201,42 +206,32 @@ if __name__ == '__main__':
     bad_fits_log  = os.path.splitext(log_file)[0] + '_bad_fits.log'
     if data_path is not None: data_paths, task_manifest = [data_path], None
 
-    # 任务：log_file 中已记录的 identifier 视为完成并跳过。
-    completed_tasks = set()
-    if os.path.exists(log_file):
-        with open(log_file, encoding='utf-8') as stream:
-            completed_tasks = {line.strip() for line in stream if line.strip()}
-    print(f'Loaded {len(completed_tasks)} completed tasks from log')
+    # 任务：log_file 中已记录的 identifier 视为完成并跳过；没有待处理任务时不加载模型。
+    completed = set(Path(log_file).read_text(encoding='utf-8').splitlines()) if os.path.exists(log_file) else set()
     if task_manifest and os.path.exists(task_manifest):
         print(f'Loading file lists from manifest: {task_manifest}')
         all_file_lists = load_file_lists_from_manifest(task_manifest)
     else:
         print(f'Organizing file lists from {data_paths}')
         all_file_lists = organize_file_lists_from_roots(data_paths, beam_filter)
-    print(f'Total file lists: {len(all_file_lists)}')
     section_file_lists = distribute_file_lists(all_file_lists, process_config.section_num, section, process_config)
-    print(f'Section {section} processing {len(section_file_lists)} file lists')
-    if section_file_lists:
-        print(f'\nTask Summary for Section {section}:')
-        for identifier, fits_list, _ in section_file_lists:
-            print(f"  [{'COMPLETED' if identifier in completed_tasks else 'PENDING'}] {identifier}: {len(fits_list)} files")
-        print()
-    pending = [task for task in section_file_lists if task[0] not in completed_tasks]
+    pending            = [task for task in section_file_lists if task[0] not in completed]
+    print(f'Section {section}: {len(section_file_lists)} of {len(all_file_lists)} file lists, {len(pending)} pending')
+    for identifier, fits_list, _ in section_file_lists:
+        print(f"  [{'COMPLETED' if identifier in completed else 'PENDING'}] {identifier}: {len(fits_list)} files")
     if not pending: sys.exit(0)
 
-    # 有待处理任务时才加载模型。
     model, decode_fn = load_detector(detector_type, detector_ckpt)
-    print(f'[Model] detector={detector_type}  ckpt={detector_ckpt}')
-    class_model = load_binary_classifier(classifier_ckpt, model_name=classifier_name)
-    print(f'[Model] classifier ckpt={classifier_ckpt}')
+    class_model      = load_binary_classifier(classifier_ckpt, model_name=classifier_name)
+    print(f'[Model] detector={detector_type} ckpt={detector_ckpt}; classifier={classifier_name} ckpt={classifier_ckpt}')
 
     failures = []
     for identifier, fits_list, info in pending:
         print(f"\n{'=' * 60}\nProcessing: {identifier}\nFiles: {len(fits_list)}\n{'=' * 60}")
-        save_path = str(Path(save_base, info['source'], 'CentData', info['date'], info['beam']))
+        save_path = Path(save_base, info['source'], 'CentData', info['date'], info['beam'])
         try:
             # 整个 beam 一次处理时先清掉旧结果；section 切片任务（有 n_search_files）多段共用输出目录，不能清理。
-            if info.get('n_search_files') is None and os.path.isdir(save_path):
+            if info.get('n_search_files') is None and save_path.is_dir():
                 print(f'Cleaning previous beam outputs: {save_path}')
                 shutil.rmtree(save_path)
             process_fits_list(fits_list, save_path, model, class_model, process_config, decode_fn=decode_fn,
@@ -245,14 +240,11 @@ if __name__ == '__main__':
             print(f'Successfully processed {identifier}')
             with open(log_file, 'a', encoding='utf-8') as stream:
                 stream.write(f'{identifier}\n')
-        except Exception as exc:  # 单个任务失败不中断其余任务，最后以非零状态退出
+        except Exception as exc:  # 单个任务失败不中断其余任务；失败原因已随 traceback 打印
             print(f'Error processing {identifier}: {exc}')
             traceback.print_exc()
-            failures.append((identifier, str(exc)))
+            failures.append(identifier)
 
-    if failures:
-        print(f'Failed tasks: {len(failures)}', file=sys.stderr)
-        for identifier, reason in failures:
-            print(f'  {identifier}: {reason}', file=sys.stderr)
-        sys.exit(1)
+    # 有失败任务时 sys.exit 把失败列表写到 stderr 并以状态 1 退出，s-pbsspt.py 据此把该 section 计为失败。
+    if failures: sys.exit(f'Failed tasks ({len(failures)}): {", ".join(failures)}')
 # fmt: on

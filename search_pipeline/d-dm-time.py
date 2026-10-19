@@ -1,7 +1,19 @@
 # fmt: off
-"""固定 DM 搜索：FITS 读取 → GPU 偏振合并、消色散 → 多倍率下采样与分类。
+"""固定 DM 单脉冲搜索：原始分辨率 GPU 消色散 + 多倍率下采样 + binary 分类。
 
-候选按 source/CalData/date/beam/倍率 保存为 npy 和 jpg。
+每个输入块的数据流：
+  1. 读盘：检索文件至少覆盖最大倍率的一张 512 点图像，读取范围再向后覆盖色散余量；后台线程只读原始整数，
+     与下一输入块重叠的文件解码后缓存在显存
+  2. 解码：原始整数上传后在 GPU 上解包，并按 NPOL/POL_TYPE 合成 uint16 总强度（读取代码与 core 相同）
+  3. 消色散：融合 kernel 按细通道原始采样时移取值，平均到公共倍率（各倍率的最大公约数）和 512 个 coarse channel，
+     并除以合成的偏振数得到单偏振量级；观测末尾不足的部分用末尾统计量生成的噪声补齐
+  4. 分类：各倍率从公共结果再做整数倍时间平均，按图预处理后分批送 binary 分类器；峰值落在补齐段的块不作候选
+  5. 保存：命中块的归一化图像写为 NPY，并画 profile 与时频图 JPG，目录为 save_base/source/CalData/date/beam/倍率/
+
+性能设计：
+  * 原始输入、重叠文件和公共消色散结果常驻显存；CuPy ↔ PyTorch 经 DLPack 零拷贝
+  * 每个输入块只消色散一次，多倍率共用；分类分批进行，只有分数、命中编号和命中图像复制回 CPU
+
 运行：CUDA_VISIBLE_DEVICES=0 python d-dm-time.py 0
 使用前设置底部的观测路径、DM、section 数和模型路径。
 """
@@ -23,28 +35,27 @@ sns.set_color_codes()
 import torch
 torch.set_num_threads(1)
 torch.set_num_interop_threads(1)
-device = torch.device('cuda')  # 本版本要求 CUDA，读取后的计算全在 GPU 上。
+# 读取后的计算全在 GPU 上，本脚本要求 CUDA。
+device = torch.device('cuda')
 
 from binary_model import build_binary_model
 
+# 1. 配置 -------------------------------------------------------------------------------------
 
 @dataclass
 class ProcessConfig:
-    """算法 / 运行时超参数。"""
+    """固定 DM 搜索配置。DM 为物理单位 pc cm^-3，只支持非负值。"""
 
-    DM: float                              = 273.5  # 用来做色散修正的 DM 值（pc cm^-3）
-    prob: float                            = 0.6    # 分类器判定阈值
-    section_num: int                       = 32     # 逻辑 section 总数
-    down_sampling_rate_list: tuple         = (8,)   # 原始分辨率消色散后再下采样
-    classifier_batch_size: int             = 16     # 推理和预处理的批大小，控制峰值显存
-    fits_prefetch_workers: int             = 2      # 主机预读线程数；0 为同步读取。
+    DM: float                              = 273.5  # 消色散使用的 DM
+    prob: float                            = 0.6    # binary 正类概率不低于该值的块记为命中
+    section_num: int                       = 32     # 切分任务的逻辑 section 总数（s-pbsspt.py 读取主配置中的同名字面量）
+    down_sampling_rate_list: tuple         = (8,)   # 消色散后的时间下采样倍率，可设多个
+    classifier_batch_size: int             = 16     # 每批分类的图像数，控制峰值显存
+    fits_prefetch_workers: int             = 2      # FITS 读取线程数兼预读深度；0 为同步读取
 
+# 2. 路径聚合与 section 分配 ------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 1. 路径聚合与 section 分配
-# ---------------------------------------------------------------------------
-
-
+# 以下 EXCLUDED_NAME_TAGS 与两个 organize 函数在 d-center-binary-gate.py、d-dm-time.py、c-manifest-build.py 中逐字相同，修改时同步。
 # 文件名含这些标记的 FITS 不参与搜索。
 EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
 
@@ -75,12 +86,14 @@ def organize_file_lists(data_path, beam_filter=None):
 
 
 def organize_file_lists_from_roots(data_paths, beam_filter=None):
-    """从多个数据根收集任务；identifier 加数据根名称前缀，info 记录 root。"""
+    """从任意层级的输入路径收集任务。输入路径不是 source 或 date 目录时，identifier 加路径名前缀以区分数据根；info 记录
+    root，以及该任务的 FITS 是否直接位于输入路径下（direct_fits，决定唯一的任务能否按文件切分）。"""
 
     tasks = []
     for data_path in data_paths:
         root   = Path(data_path).name
-        tasks += [(f'{root}_{identifier}', files, {**info, 'root': root})
+        tasks += [(identifier if root in (info['source'], info['date']) else f'{root}_{identifier}', files,
+                   {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)})
                   for identifier, files, info in organize_file_lists(data_path, beam_filter)]
 
     return tasks
@@ -89,59 +102,57 @@ def organize_file_lists_from_roots(data_paths, beam_filter=None):
 def distribute_file_lists(file_lists, section_num, section, config):
     """为当前 section 分配任务（签名与 d-center-binary-gate.py 一致）。
 
-    多个任务按序号轮流分配。只有一个任务时把文件按连续区间切成 section_num 段，每段末尾补上色散读取余量
-    （只读不检索）；info 记录 n_search_files（本段搜索的文件数）与 reference_file_leng（TOA 换算用的标称文件长度）。
+    多个任务按文件数均衡地整 beam 分配。只有一个任务、且它的 FITS 直接位于输入路径下时，把文件按连续区间切成 section_num 段，
+    每段末尾补上色散读取余量（只读不检索）；identifier 以本段搜索的文件区间结尾，info 记录 n_search_files（本段搜索的
+    文件数）与 reference_file_leng（TOA 换算用的标称文件长度）。
     """
 
     if section_num <= 0:
         raise ValueError(f'section_num={section_num} 必须大于 0')
     if not 0 <= section < section_num:
         raise ValueError(f'section={section} 必须位于 [0, {section_num})')
-    if len(file_lists) != 1:
-        return [task for index, task in enumerate(file_lists) if index % section_num == section]
+    if len(file_lists) != 1 or not file_lists[0][2].get('direct_fits'):
+        # 整 beam 分配：按文件数从大到小，依次交给当前文件总数最少的 section；各 section 由同一份任务列表算出相同结果。
+        loads, owner = [0] * section_num, {}
+        for index in sorted(range(len(file_lists)), key=lambda i: -len(file_lists[i][1])):
+            owner[index]         = loads.index(min(loads))
+            loads[owner[index]] += len(file_lists[index][1])
+        return [task for index, task in enumerate(file_lists) if owner[index] == section]
 
     identifier, fits_list, info = file_lists[0]
     section_size = -(-len(fits_list) // section_num)
-    start, stop  = section * section_size, (section + 1) * section_size
-    n_search     = len(fits_list[start:stop])
-    if n_search == 0: return []
+    start, stop  = section * section_size, min((section + 1) * section_size, len(fits_list))
+    if start >= stop: return []
     with fits.open(fits_list[0], memmap=True, lazy_load_hdus=True) as f:
         time_reso      = f[1].header['TBIN']
         nominal_length = f[1].header['NAXIS2'] * f[1].header['NSBLK']
         freq           = f[1].data['DAT_FREQ'][0, :].astype(np.float64)
     dds_max    = int(4.15 * config.DM * (freq.min()**-2 - freq.max()**-2) * 1e3 / time_reso)
     post_files = int(np.ceil(dds_max / nominal_length))
-    task_info  = {**info, 'n_search_files': n_search, 'reference_file_leng': nominal_length}
+    task_info  = {**info, 'n_search_files': stop - start, 'reference_file_leng': nominal_length}
 
-    return [(f'{identifier}_section{section}', fits_list[start:stop + post_files], task_info)]
+    return [(f'{identifier}_files{start:04d}-{stop - 1:04d}', fits_list[start:stop + post_files], task_info)]
 
-
-# ---------------------------------------------------------------------------
-# 2. 模型加载
-# ---------------------------------------------------------------------------
-
+# 3. 模型加载 ---------------------------------------------------------------------------------
 
 def load_binary_classifier(ckpt_path, model_type='ConvNeXtNet', model_name='convnext_tiny', num_classes=2, dropout=0.5):
-    """加载 state_dict 或完整 checkpoint，兼容旧 PyTorch。"""
+    """构建 binary 分类器并加载权重，切换到 eval；兼容纯 state_dict 与带 ``model_state_dict`` 的 checkpoint。"""
 
     model = build_binary_model(model_type=model_type, model_name=model_name, num_classes=num_classes,
                                pretrained=False, dropout=dropout).to(device)
 
     try:
         state = torch.load(ckpt_path, map_location=device, weights_only=False)
-    except TypeError:
+    except TypeError:  # torch < 1.13 没有 weights_only 参数
         state = torch.load(ckpt_path, map_location=device)
     state = state.get('model_state_dict', state)
     model.load_state_dict(state, strict=True)
 
     return model.eval()
 
+# 4. FITS 读取与 GPU 偏振合并 -----------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 3. FITS 读取与 GPU 偏振合并
-# ---------------------------------------------------------------------------
-
-
+# 以下 read_fits_data、_UNPACK_KERNEL、load_fits_file 在 d-center-binary-core.py 与 d-dm-time.py 中逐字相同，修改时两边同步。
 def read_fits_data(file_name):
     """后台线程只读原始整数、不解码，返回 ``(raw, layout)`` 交给 load_fits_file 上传。
 
@@ -205,13 +216,11 @@ def load_fits_file(host_data, reverse, out=None):
 
     return out
 
+# 5. GPU 原始采样消色散 -----------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 4. GPU 原始采样消色散
-# ---------------------------------------------------------------------------
-
-# 一个线程输出一个粗频率/时间像素，先按细通道原始时移取样，再平均时间和频率；除以 pol_count 得到单偏振量级。
-# 融合 kernel 避免构建完整 float32 消色散矩阵及二维索引矩阵。
+# 消色散：每个线程输出一个 (时间, coarse channel) 像素，对 freq_factor 个细通道各自按原始采样时移取 time_factor 个采样，
+# 求平均后再除以 pol_count 得到单偏振量级。shifts 为以最高频为参考的细通道时移；融合 kernel 不生成完整的 float32
+# 消色散矩阵与二维索引矩阵。
 _DEDISPERSE_KERNEL = cp.RawKernel(r"""
 extern "C" __global__
 void dedisperse(const unsigned short* raw, const long long* shifts, float* out,
@@ -232,14 +241,11 @@ void dedisperse(const unsigned short* raw, const long long* shifts, float* out,
 }
 """, 'dedisperse')
 
-
-# ---------------------------------------------------------------------------
-# 5. GPU 批量归一化
-# ---------------------------------------------------------------------------
-
+# 6. GPU 批量归一化 ---------------------------------------------------------------------------
 
 def preprocess_data(data, exp_cut=5):
-    """GPU 批量预处理：(N,T,F) 按图除时间基线、5/95% 截断、min-max。"""
+    """binary 输入原位预处理（与训练侧一致）：(N, time, freq) 每张图 +1 后按通道除以时间均值，按 exp_cut 与 100 - exp_cut
+    百分位（线性插值）截断，再逐图线性缩放到 [0, 1]。"""
 
     # 每张图按时间轴计算频率通道基线，保持训练时的预处理定义。
     data.add_(1)
@@ -265,15 +271,11 @@ def preprocess_data(data, exp_cut=5):
 
     return data
 
-
-# ---------------------------------------------------------------------------
-# 6. 候选可视化与保存
-# ---------------------------------------------------------------------------
-
+# 7. 候选可视化与保存 -------------------------------------------------------------------------
 
 def plot_burst(data, filename, block, time_reso, fits_number, block_size, save_path, file_leng, down_sampling_rate, freq,
                file_start_seconds=None):
-    """画检测到的脉冲：上半 profile，下半 2D 频谱。"""
+    """上方为全频平均 profile 并标出峰值，下方为时频图；文件名带峰值时刻（s）。"""
 
     w, h       = data.shape
     profile    = np.mean(data, axis=1)
@@ -304,24 +306,30 @@ def plot_burst(data, filename, block, time_reso, fits_number, block_size, save_p
     plt.savefig('{}{}-{:0>4d}-{}.jpg'.format(save_path, filename, block, peak_time), format='jpg', dpi=300, bbox_inches='tight')
     plt.close()
 
-
-# ---------------------------------------------------------------------------
-# 7. 主处理函数
-# ---------------------------------------------------------------------------
-
+# 8. 主处理函数 -------------------------------------------------------------------------------
 
 def process_fits_list(fits_list, model, config, save_path, n_search_files=None, reference_file_leng=None):
-    """原始分辨率 GPU 消色散 → GPU 下采样/预处理/分类；命中后下载图像保存。"""
+    """固定 DM 搜索主循环：逐个输入块消色散，按各倍率下采样并分类，保存命中块。
 
+    Args:
+        fits_list           : 已排序的 FITS 路径列表。
+        model               : binary 分类模型（已 eval、已在 device 上）。
+        config              : :class:`ProcessConfig`。
+        save_path           : 结果目录，各倍率写入其下的 ``{rate:04d}/`` 子目录。
+        n_search_files      : 只检索前 n_search_files 个文件，其余只作色散读取余量；None 表示全部检索。
+        reference_file_leng : 观测的标称单文件采样数，用于 TOA 换算；None 时取首个文件长度。
+    """
+
+    # ── 1. 观测参数 ─────────────────────────────────────────────────────────────────────────
     # 负 DM 的时移为负，消色散 kernel 会读到输入缓冲之前的显存。
     if config.DM < 0:
         raise ValueError(f'DM={config.DM} 必须非负')
     rates        = [int(r) for r in config.down_sampling_rate_list]
-    common_rate  = int(np.gcd.reduce(rates))  # 公共时间平均倍率，保证各尺度可由整数倍平均得到。
+    common_rate  = int(np.gcd.reduce(rates))  # 公共时间平均倍率，各倍率都能由它整数倍平均得到
     search_limit = len(fits_list) if n_search_files is None else n_search_files  # 排除 section 末尾只读的重叠文件
     os.makedirs(save_path, exist_ok=True)
 
-    # 读取真实长度；最后一个 FITS 的 NAXIS2 可以不同，标称长度仅用于 TOA。offsets 为各文件在列表中的起始采样。
+    # 各文件的真实采样数（最后一个 FITS 的 NAXIS2 可以不同）及其在列表中的起始采样；标称长度只用于 TOA。
     lengths = [h['NAXIS2'] * h['NSBLK'] for h in (fits.getheader(path, 1) for path in fits_list)]
     offsets = np.concatenate(([0], np.cumsum(lengths)))
     with fits.open(fits_list[0], memmap=True, lazy_load_hdus=True) as f:
@@ -335,7 +343,8 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
     if freq_reso % 512:
         raise ValueError(f'NCHAN={freq_reso} 必须是 512 的整数倍')
 
-    # 统一频率方向，并预计算每个细通道的原始采样时移。
+    # ── 2. 频率方向与色散时移 ───────────────────────────────────────────────────────────────
+    # 频率统一为升序，预计算以最高频为参考的细通道原始采样时移。
     file_leng    = reference_file_leng or lengths[0]
     reverse_flag = freq[0] > freq[-1]
     if reverse_flag: freq = freq[::-1]
@@ -343,31 +352,32 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
     max_shift = int(shifts.max())
     print(f'GPU 原始分辨率消色散：DM={config.DM}, 最大时移={max_shift}, 后下采样={rates}')
 
+    # ── 3. 逐个输入块 ───────────────────────────────────────────────────────────────────────
     file_cache, prefetch_futures, prefetch_next = {}, {}, 0
-    # 共用 PyTorch 当前 CUDA stream，保证 CuPy kernel 与零拷贝 tensor 消费顺序。
+    # 共用 PyTorch 当前 CUDA stream，保证 CuPy kernel 与零拷贝 tensor 的执行顺序。
     with (ThreadPoolExecutor(max_workers=max(1, config.fits_prefetch_workers)) as prefetch_executor,
           cp.cuda.Device(device.index or torch.cuda.current_device()),
           cp.cuda.ExternalStream(torch.cuda.current_stream().cuda_stream)):
         shifts_gpu = cp.asarray(shifts)
         i          = 0
         while i < search_limit:
-            # 真实检索文件 [i, end) 至少覆盖最大倍率的一张 512 点图像；每个倍率均向上补齐 512 点窗口，
-            # 读取范围 [i, read_end) 再覆盖色散余量，后续文件只为低频色散延迟提供提前量。
+            # 3.1 检索文件 [i, end) 至少覆盖最大倍率的一张 512 点图像，每个倍率均向上补齐 512 点窗口；读取范围
+            #     [i, read_end) 再覆盖色散余量，后续文件只为低频色散延迟提供提前量。
             end            = min(search_limit, int(np.searchsorted(offsets, offsets[i] + max(rates) * 512)))
             real_samples   = int(offsets[end] - offsets[i])
             target_samples = max(((real_samples + r * 512 - 1) // (r * 512)) * r * 512 for r in rates)
             needed_samples = target_samples + max_shift
             read_end       = min(len(fits_list), int(np.searchsorted(offsets, offsets[i] + needed_samples)))
 
-            # 后台按文件顺序预读主机数组；GPU 上传和计算在主线程的同一 stream 上执行。
+            # 3.2 后台按文件顺序预读主机数组；GPU 上传和计算在主线程的同一 stream 上执行。
             if config.fits_prefetch_workers:
                 prefetch_stop = min(len(fits_list), read_end + config.fits_prefetch_workers)
                 for path in fits_list[prefetch_next:prefetch_stop]:
                     prefetch_futures[path] = prefetch_executor.submit(read_fits_data, path)
                 prefetch_next = prefetch_stop
 
-            # 逐文件上传并填入连续缓冲，消费过的文件立即释放；只缓存与下一窗口重叠的文件，下一窗口一定会用到。
-            # 大倍率跨多个 FITS 时，可省掉整组原始 GPU 文件与拼接结果同时驻留的显存。
+            # 3.3 逐文件上传并填入连续缓冲，消费过的文件立即释放；只缓存与下一输入块重叠的文件，下一输入块一定会用到。
+            #     大倍率跨多个 FITS 时，省掉整组原始 GPU 文件与拼接结果同时驻留的显存。
             raw_data = cp.empty((needed_samples, freq_reso), dtype=cp.uint16)
             offset   = 0
             for file_index in range(i, read_end):
@@ -383,8 +393,8 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
                 if file_index >= end: file_cache[path] = data
                 del data
 
+            # 3.4 观测结束后用末尾真实采样的统计量生成噪声，补足窗口及色散余量。
             if offset < needed_samples:
-                # 观测结束后用末尾真实样本的统计量生成噪声，补足窗口及色散余量。
                 tail   = raw_data[max(0, offset - 4096):offset].astype(cp.float32)
                 noise  = cp.random.random((needed_samples - offset, freq_reso), dtype=cp.float32)
                 noise *= tail.std()
@@ -392,23 +402,24 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
                 raw_data[offset:] = cp.clip(noise, 0, 65535).astype(cp.uint16)
                 del tail, noise
 
-            # 多文件窗口以首文件为名，block 编号从零开始。
+            # 3.5 多文件输入块以首文件命名，block 编号从零开始。
             filename           = Path(fits_list[i]).stem
             fits_number        = int(re.search(r'(\d{4})\.fits$', fits_list[i]).group(1))
             file_start_seconds = (fits_number - 1) * file_leng * time_reso
             print(f'Processing file {fits_number}: {filename}; real_samples={real_samples}, padded_samples={target_samples}')
 
-            # 每个输入块只消色散一次；kernel 内先应用原始采样时移，再做公共倍率平均。
+            # 3.6 每个输入块只消色散一次：kernel 先按原始采样时移取值，再做公共倍率与频率平均。
             common_samples = target_samples // common_rate
             common_gpu     = cp.empty((common_samples, 512), dtype=cp.float32)
             _DEDISPERSE_KERNEL(((common_gpu.size + 255) // 256,), (256,),
                                (raw_data, shifts_gpu, common_gpu, np.int64(common_samples),
                                 np.int32(freq_reso), np.int32(freq_reso // 512), np.int32(common_rate), np.int32(pol_count)))
             common_data = torch.utils.dlpack.from_dlpack(common_gpu)
-            del raw_data  # 同一 CUDA stream 顺序执行，消色散后释放连续输入缓冲。
+            del raw_data  # 同一 CUDA stream 顺序执行，消色散后即可释放输入缓冲
             # CuPy 和 PyTorch 各自维护内存池；归还闲置的原始数据缓冲，留给模型及同卡进程。
             cp.get_default_memory_pool().free_all_blocks()
 
+            # 3.7 各倍率下采样、分类与保存。
             for rate in rates:
                 nblocks    = (real_samples + rate * 512 - 1) // (rate * 512)
                 extra_rate = rate // common_rate
@@ -452,23 +463,21 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
             del common_data, common_gpu
             i = end
 
-
-# ---------------------------------------------------------------------------
-# 8. 入口配置与任务执行
-# ---------------------------------------------------------------------------
+# 9. 入口配置与任务执行 -----------------------------------------------------------------------
 
 if __name__ == '__main__':
 
     # section 由提交器传入，默认处理第 0 段。
     section = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    # s-pbsspt.py 用正则读取这里唯一的字面量 "section_num = N,"，修改时保持该写法。
     config  = ProcessConfig(
         DM                      = 1376.5,
         prob                    = 0.6,
-        section_num             = 32,  # 逻辑 section 总数
+        section_num             = 32,
         # 支持多个倍率，例如 [4, 8, 16, 32]；公共数据按最大公约数复用。
         down_sampling_rate_list = np.array([8]),
-        classifier_batch_size   = 32,  # 每批分类窗口数，控制推理显存。
-        fits_prefetch_workers   = 2,   # 主机预读线程数；0 为同步读取。
+        classifier_batch_size   = 32,  # 每批分类的图像数，控制峰值显存
+        fits_prefetch_workers   = 2,   # FITS 读取线程数兼预读深度；0 为同步读取
     )
 
     # 加载分类模型。
@@ -477,7 +486,7 @@ if __name__ == '__main__':
     print(f'[Model] loaded classifier from {classifier_ckpt}')
 
     # 观测路径与输出位置。
-    # data_path 既可以是 source/date/ 直接含 fits 的目录，也可以是 source/ 含多 date 子目录的目录
+    # data_path 可以是任意层级的目录：数据根、source、date，或直接含 FITS 的目录。
     data_path   = '/path/to/fast_observation/source/date/'  # 非 None 时覆盖 data_paths
     data_paths  = [data_path]
     save_base   = '/path/to/drafts_search_output/'
@@ -486,16 +495,16 @@ if __name__ == '__main__':
     # 多目标时设 data_path=None，并在 data_paths 中列出各观测路径。
     if data_path is not None: data_paths = [data_path]
 
-    # 收集文件
+    # 收集任务。
     print(f'Organizing file lists from {data_paths}')
     all_file_lists = organize_file_lists_from_roots(data_paths, beam_filter)
     print(f'Total file lists: {len(all_file_lists)}')
 
-    # 当前 section 处理的子集
+    # 当前 section 分到的任务。
     section_file_lists = distribute_file_lists(all_file_lists, config.section_num, section, config)
     print(f'Section {section} processing {len(section_file_lists)} file lists')
 
-    # 文件组之间继续处理；累计失败用于最终 PBS 作业退出状态。
+    # 单个任务失败不中断其余任务；有失败时以非零状态退出，s-pbsspt.py 据此把该 section 计为失败。
     failures = 0
     for identifier, fits_list, info in section_file_lists:
         print(f"\n{'=' * 60}\nProcessing: {identifier}\nFiles: {len(fits_list)}\n{'=' * 60}")
