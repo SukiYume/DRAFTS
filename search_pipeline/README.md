@@ -1,6 +1,6 @@
 <h1 align="center">DRAFTS · 单脉冲搜索</h1>
 
-<p align="center"><strong>在 FAST 观测中进行 GPU 盲搜或固定 DM 搜索。</strong></p>
+<p align="center"><strong>在 FAST 观测中进行 GPU 盲搜或固定 DM 搜索。</strong><br>本目录自包含，可独立运行。</p>
 
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
@@ -8,130 +8,128 @@
   <img alt="Input PSRFITS" src="https://img.shields.io/badge/Input-PSRFITS-555555?style=flat-square">
 </p>
 
-<p align="center"><a href="#搜索路径">搜索路径</a> · <a href="#安装与输入">安装与输入</a> · <a href="#模型权重">模型权重</a> · <a href="#盲搜">盲搜</a> · <a href="#固定-dm">固定 DM</a> · <a href="#pbs-与压缩观测">PBS 与压缩观测</a> · <a href="#独立运行与同步">独立运行与同步</a></p>
+<p align="center"><a href="#盲搜">盲搜</a> · <a href="#固定-dm">固定 DM</a> · <a href="#pbs-批量提交">PBS 批量提交</a> · <a href="#辅助脚本">辅助脚本</a></p>
 
 ---
 
-## 搜索路径
-
-| 任务 | 入口 | 结果 |
-| --- | --- | --- |
-| 未知 DM | `t-blind-section.py` 或 `d-center-binary-gate.py` | CenterNet 定位时间–DM 中心，ConvNeXt 复核时频切片 |
-| 已知 DM | `d-dm-time.py` 或 `search_xzdata/fixed_dm_runner.py` | 按指定 DM 消色散，在一个或多个时间倍率上分类 |
-| 大批观测 | `c-manifest-build.py`、`s-pbsspt.py` | 生成观测清单，按分段组织 PBS 作业 |
-
-```mermaid
-flowchart LR
-    A["PSRFITS 预读"] --> B["GPU 解包与 RFI 掩码"]
-    B --> C["盲搜 · 时间–DM 图"]
-    C --> D["CenterNet 检测"]
-    D --> E["原始及掩码切片复核"]
-    B --> F["固定 DM · 多倍率时频图"]
-    F --> G["ConvNeXt 分类"]
-```
-
-## 安装与输入
-
-在本目录使用 Python 3.11 和 NVIDIA GPU。安装匹配 CUDA 的 PyTorch、torchvision 和 CuPy。下例使用 CUDA 12。
+在本目录运行命令。以下示例使用 Python 3.11、NVIDIA GPU 和 CUDA 12，PyTorch、torchvision 和 CuPy 需与 CUDA 环境匹配。
 
 ```bash
 python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
-python -c "import torch, cupy; print(torch.cuda.is_available(), cupy.cuda.runtime.getDeviceCount())"
 ```
 
-输入按 `源名/观测日期/` 组织，文件名含 `-M01_` 等波束标识。使用连续编号的 `source_tracking-M01_0001.fits` 一类文件。固定 DM 入口从末尾四位编号换算时间。扫描器跳过含 `_N_`、`_W_` 或 `_F_` 的文件。支持 2 位及 8 位 PSRFITS，通道数须为 512 的整数倍。
-
-## 模型权重
-
-将所需文件放入 `models/`。默认模型的 `DRAFTS_MODEL_BASE_URL` 下载约定与 SHA-256 见 [PUT_WEIGHTS_HERE.txt](models/PUT_WEIGHTS_HERE.txt)。固定 DM 搜索只需分类器。
-
-| 用途 | 文件名 | 配置 |
-| --- | --- | --- |
-| 默认检测器 | `object_best_model_centernet_conv_tiny_ema_v10.pth` | `centernet_conv_tiny` |
-| 默认分类器 | `binary_best_model_conv_small_ema.pth` | `convnext_small` |
-| 可选 v20 最佳 EMA | `object_best_model_centernet_conv_tiny_ema_v20.pth` | `centernet_conv_tiny` |
-| 可选 v20 SWA | `object_best_model_centernet_conv_tiny_ema_v20_swa.pth` | `centernet_conv_tiny` |
-
-选择 v20 时，在单段命令中传入 `--detector-ckpt models/object_best_model_centernet_conv_tiny_ema_v20.pth`，或在批处理脚本中设置 `DETECTOR_CKPT`。SWA 使用表中相应文件名。每套权重使用独立输出目录。
+按 `源名/日期/` 存放连续编号的 PSRFITS，例如 `./observations/source/date/source_tracking-M01_0001.fits`。两种搜索都支持 2 位和 8 位数据，通道数须为 512 的整数倍。程序按 `-M01_` 等波束标识分组，跳过文件名含 `_N_`、`_W_` 或 `_F_` 的文件。
 
 ## 盲搜
 
-将 `OBS` 设为直接包含 FITS 的观测目录。先预演文件分配，确认 `section_file_lists` 有任务，再移除 `--dry-run` 运行。包装脚本加载 `d-center-binary-gate.py`，由后者调用 `d-center-binary-core.py`。
+色散量（DM）未知时，编辑 [`d-center-binary-gate.py`](d-center-binary-gate.py) 底部的配置。该入口分配任务、加载模型并调用 GPU 搜索核 [`d-center-binary-core.py`](d-center-binary-core.py)。
 
-```bash
-OBS=/path/to/observations/source/date
-CUDA_VISIBLE_DEVICES=0 python t-blind-section.py --section 0 --gpu-num 1 \
-  --data-path "$OBS" --output-root ./runs/blind_v10 --beam M01 --dry-run
+```mermaid
+flowchart LR
+    A["PSRFITS"] --> B["RFI 掩码与多 DM 消色散"]
+    B --> C["CenterNet 在时间–DM 图上定位"]
+    C --> D["ConvNeXt 复核原始与掩码时频图"]
+    D --> E["候选清单与诊断图"]
 ```
 
-批处理脚本接收一个或多个观测路径。`GPU_NUM` 默认 8，进程依次使用从 0 开始的 GPU 编号。每个输入路径都会启动一组进程。
+### 设置观测和模型
 
-```bash
-GPU_NUM=2 BEAM=M01 OUTPUT_ROOT=./runs/two_cards bash t-blind-batch.sh "$OBS"
+将 `data_path` 指向直接包含 FITS 的观测目录，`save_base` 指向本次搜索的输出根目录。`beam_filter` 默认为 `'all'`。下例只搜索 M01。
+
+```python
+data_path   = './observations/source/date'
+beam_filter = 'M01'
+save_base   = './runs/blind'
+log_file    = './blind.log'
 ```
-
-| 单段参数 | 批处理变量 | 默认值与含义 |
-| --- | --- | --- |
-| `--dm-min`、`--dm-range`、`--dm-step` | `DM_MIN`、`DM_RANGE`、`DM_STEP` | `0`、`4096`、`1`。搜索区间为左闭右开，单位为 pc cm⁻³。宽度除以步长须为 1,024 的正整数倍 |
-| `--dm-threshold`、`--det-prob` | `DM_THRESHOLD`、`DET_PROB` | 保留 DM 大于 10 的候选，检测置信度阈值为 0.45 |
-| `--time-factor`、`--block-size` | `TIME_FACTOR`、`BLOCK_SIZE` | `8`、`4096`。搜索采样间隔为 49.152 µs 乘以时间倍率，块长为 512 的整数倍 |
-
-盲搜的原始与掩码时频切片正类概率都须大于 0.5。盲搜和固定 DM 搜索均默认启用通道过滤，`rfi_filter = True`，零 DM 时间掩码默认为 `rfi_zero_dm_filter = False`。
 
 > [!WARNING]
-> 每次重跑请使用独立输出根目录。整波束盲搜会先清空该波束的目标目录，分段盲搜会追加候选清单。直接运行 gate 时还需为当前搜索指定匹配的 `log_file`，完成日志中已有的任务标识会被跳过。
+> 每次新搜索请使用独立的 `save_base` 和 `log_file`。入口会跳过日志中已完成的任务。整波束任务会先清空该波束的输出目录，按文件分段的任务会向候选清单追加记录。
 
-结果写入 `输出根/源名/CentData/日期/波束/`。`candidate_manifest.jsonl` 每行记录候选的时间、DM、模型分数及文件路径。JPG 展示诊断图，NPY 保存时间–DM 数据。下面的命令递归汇总已完成的搜索。
+将检测器和分类器权重放入 `models/`，按[权重说明](models/PUT_WEIGHTS_HERE.txt)核对文件。以下是入口默认配置。使用自训权重时，分别填写模型名称和对应的权重路径。
+
+```python
+detector_type   = 'centernet_conv_tiny'
+detector_ckpt   = './models/object_best_model_centernet_conv_tiny_ema_v10.pth'
+classifier_name = 'convnext_small'
+classifier_ckpt = './models/binary_best_model_conv_small_ema.pth'
+```
+
+### 配置搜索并运行
+
+在入口底部的 `ProcessConfig(...)` 中设置下列参数。DM 的单位为 pc cm⁻³。
+
+| 参数 | 入口默认值 | 用法 |
+| --- | --- | --- |
+| `dm_min`、`dm_range`、`dm_step` | `0`、`4096`、`1` | 依次为起点、区间宽度和步长。搜索区间为 `[dm_min, dm_min + dm_range)`，试探数 `dm_range / dm_step` 须为 1024 的正整数倍 |
+| `dm_threshold`、`det_prob` | `10`、`0.45` | 候选 DM 和 CenterNet 置信度须分别高于这两个阈值 |
+| `block_size` | `4096` | 每张检测图覆盖的搜索采样点数，取 512 的正整数倍 |
+| `time_factor` | `8` | 搜索采样间隔为 `49.152 µs × time_factor`，默认 393.216 µs，须为原始采样间隔的整数倍 |
+| `section_num` | `32` | 任务总段数。单卡一次跑完全部任务时设为 `1` |
+| `rfi_filter`、`rfi_zero_dm_filter` | `True`、`False` | 默认屏蔽受射频干扰（RFI）影响的通道。两项均为 `True` 时还会屏蔽零 DM 干扰时段 |
+
+运行第 0 段。`CUDA_VISIBLE_DEVICES` 选择 GPU，脚本后的数字指定从 0 开始的段号。
 
 ```bash
-python c-manifest-summary.py --root ./runs/blind_v10 --csv ./c-candidates.csv
+CUDA_VISIBLE_DEVICES=0 python d-center-binary-gate.py 0
 ```
+
+原始和掩码时频图的正类概率都大于 0.5 时，程序将候选写到 `save_base/源名/CentData/日期/波束/`。`candidate_manifest.jsonl` 记录到达时间、DM、分数和文件路径，JPG 展示诊断图，NPY 保存时间–DM 数组。
 
 ## 固定 DM
 
-下面的单段入口接受一个观测和一个波束。示例使用 DM 500 pc cm⁻³、时间下采样倍率 8 和 16。倍率以原始采样间隔为单位。
+已知 DM 时，编辑 [`d-dm-time.py`](d-dm-time.py) 底部的 `ProcessConfig(...)` 和路径。程序按指定 DM 消色散，再对各时间尺度的时频切片分类。模型只需配置 `classifier_name` 和 `classifier_ckpt`，默认使用与盲搜相同的 ConvNeXt Small 分类器。
 
-```bash
-CUDA_VISIBLE_DEVICES=0 python search_xzdata/fixed_dm_runner.py \
-  --section 0 --section-num 1 --data-path /path/to/observations/source/date \
-  --output-root ./runs/fixed --beam M01 --dm 500 --probability 0.6 \
-  --downsample-rates 8,16 --search-script ./d-dm-time.py \
-  --classifier ./models/binary_best_model_conv_small_ema.pth \
-  --model-type ConvNeXtNet --model-name convnext_small
+| 参数 | 入口默认值 | 用法 |
+| --- | --- | --- |
+| `DM` | `1376.5` | 填入目标的非负 DM，单位为 pc cm⁻³ |
+| `prob` | `0.6` | 保留正类概率大于或等于该值、峰值落在真实观测内的切片 |
+| `down_sampling_rate_list` | `(8,)` | 按原始采样间隔的正整数倍做时间平均。多尺度示例为 `(8, 16)` |
+| `section_num` | `32` | 任务总段数。设为 `1` 时第 0 段覆盖全部任务 |
+
+程序按文件名末尾的四位编号换算时间，默认搜索 M01。设置观测目录 `data_path` 和独立输出目录 `save_base` 后，运行第 0 段。
+
+```python
+data_path   = './observations/source/date'
+save_base   = './runs/fixed'
+beam_filter = 'M01'
 ```
 
-该命令将通过阈值的时频图和数组保存到 `runs/fixed/CalData/日期/波束/0008/`、`0016/`。直接使用 `d-dm-time.py` 时，先在主程序配置观测路径、`save_base` 和目标 DM，再用 `python d-dm-time.py 0` 运行第 0 段。模板配置为 `DM=1376.5`、`prob=0.6`、`down_sampling_rate_list=(8,)`、`section_num=32`。同一目录重跑可能混合不同批次的结果。
+```bash
+CUDA_VISIBLE_DEVICES=0 python d-dm-time.py 0
+```
 
-如需检查输入，可先设置 `c-data-check.py` 中的 `data_path`，运行 `python c-data-check.py 0` 按每五个文件一组绘制 M01 诊断图。`t-binary-bench.sh` 用于比较 Tiny 与 Small 分类器。运行前需配置观测路径、GPU 编号和两份权重。脚本默认 `CLEAN_OUTPUT=1`，会清理对应的任务输出目录，可用 `--summarize-only` 汇总已有结果。
+输出位于 `save_base/源名/CalData/日期/波束/倍率/`。倍率 8 对应 `0008/`，目录内的 JPG 标出峰值时间，NPY 保存归一化时频图。
 
-## PBS 与压缩观测
+## PBS 批量提交
 
-先配置目标入口底部的数据路径、波束、保存根和模型。gate 的 `data_path` 优先，其次读取已存在的 `task_manifest`，其余情况扫描 `data_paths`。清单记录生成时选择的波束。下例生成清单并预览 PBS 脚本。
+先在目标入口设置 `section_num`，保留单独一行的整数写法，例如 `section_num = 32,`。仅有一个波束任务且 FITS 直接位于输入目录时，程序按连续文件分段并补读色散余量。其他情况按整波束分配，空段会直接退出。
+
+批量扫描多个目录时，两个入口都可设 `data_path = None` 并填写 `data_paths`。固定 DM 还可用 `data_paths_file` 逐行列出目录。盲搜可用 [`c-manifest-build.py`](c-manifest-build.py) 预先扫描观测，生成任务清单。
 
 ```bash
-python c-manifest-build.py --data-path /path/to/observations --beam-filter all --output ./tasks.json
+python c-manifest-build.py --data-path ./observations --beam-filter all --output ./tasks.json
+```
+
+使用清单时，在盲搜入口设置 `data_path = None` 和 `task_manifest = './tasks.json'`。入口优先读取已有清单，波束由生成清单时的 `--beam-filter` 决定。直接扫描 `data_paths` 时设 `task_manifest = None`。
+
+[`s-pbsspt.py`](s-pbsspt.py) 从所选入口读取总段数。下例分别预览两种作业，`--nodes 1:2` 表示在编号 1 的节点上安排两个单 GPU 作业。每张卡默认逐段执行。
+
+```bash
 python s-pbsspt.py --script d-center-binary-gate.py --nodes 1:2 --job-name blind --dry-run
+python s-pbsspt.py --script d-dm-time.py --nodes 1:2 --job-name fixed --dry-run
 ```
 
-将 gate 的 `data_path` 设为 `None` 并将 `task_manifest` 指向 `tasks.json` 即可使用清单。提交器从入口中读取唯一的 `section_num` 字面量。`1:2` 表示在编号 1 的节点上安排两个单 GPU 作业，按实际资源和环境调整 `--nodes` 与 `--conda-env`。`--dry-run` 生成 `pbsspt/` 文件，正式提交需去掉该选项。
+按集群资源调整 `--nodes` 和 `--conda-env`（默认 `pytorch`）。检查 `pbsspt/` 下生成的 PBS 文件后，去掉所选命令的 `--dry-run` 即可通过 `qsub` 提交。
 
-只有单个波束任务且 FITS 直接位于输入路径时，分段才按连续文件范围切分并补读色散余量。其他情况按整波束分配。检查日志中的实际文件数和成功分段，空分段会正常退出。
+## 辅助脚本
 
-`search_xzdata/run_fixed_dm_xz.sh` 按 TSV 清单处理 `.fits.xz`。首行按下列顺序使用制表符分隔。
-
-```text
-unit_id	obs_id	beam	source_dir	prefix	expected_files	sections
-```
-
-- `list` 读取 `XZ_SEARCH_ROOT` 和 `XZ_SEARCH_MANIFEST`。每行指定观测、波束、压缩文件目录、前缀、预期数量和分段数。
-- `start <unit_id>` 使用 `XZ_SEARCH_OUTPUT_BASE`、`XZ_SEARCH_OUTPUT_GROUP`、`XZ_SEARCH_DM`、`XZ_SEARCH_PROBABILITY`、`XZ_SEARCH_DOWNSAMPLE_RATES`、`XZ_SEARCH_MODEL_TYPE`、`XZ_SEARCH_MODEL_NAME`、`XZ_SEARCH_CLASSIFIER` 与 `XZ_SEARCH_PBS_NODE`。默认由 `extract_xz.sh` 解压，调用 `d-dm-time.py` 搜索。
-- `status <unit_id>` 查看任务进度。全部分段成功后进入 `WAIT_TOA`，保留解压数据供核对。`discard-empty` 仅用于已确认没有 JPG 或 NPY 候选的完整任务。
-
-## 独立运行与同步
-
-`binary_model.py` 来自 `binary_classification/`，`centernet_model.py` 和 `centernet_eval.py` 来自 `object_detection/`。盲搜核与注入基准的搜索核全文同步。固定 DM 入口独立包含 FITS 读取与 RFI 处理，126 行掩码段同时与生成模块保持逐字一致。
+- `t-blind-section.py` 和 `t-blind-batch.sh` 用于无 PBS 的单机盲搜测试，分别支持单段命令行配置和多卡批处理。
+- `t-binary-bench.sh` 比较 Tiny 和 Small 分类器的固定 DM 搜索结果，默认 `CLEAN_OUTPUT=1` 会清理对应任务的输出。
+- `c-data-check.py` 将每组 5 个 8 位 FITS 画成瀑布图。`c-manifest-summary.py` 将盲搜候选清单汇总为 CSV 或 JSON。
+- `search_xzdata/` 中的 `run_fixed_dm_xz.sh` 按清单调度 `.fits.xz` 解压和固定 DM 作业，`fixed_dm_runner.py` 执行单段搜索。`extract_xz.sh` 也可独立按目录或文件列表解压。
 
 ---
 
-<p align="center"><sub>DRAFTS · 文件分段、GPU 搜索与候选汇总</sub></p>
+<p align="center"><sub>DRAFTS · 从 FAST 观测到单脉冲候选</sub></p>

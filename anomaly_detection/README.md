@@ -87,7 +87,7 @@ python extract_latents.py --h5_path "$TEST_H5" --model_path "$WEIGHTS" \
   --encoder convnext --latent_dim 128 --kl_weight 0.05 --method umap --output_dir ./latents
 ```
 
-输出为 `latents.npz`、`embedding_umap.npz` 与 `latent_space_umap.png`。本目录的 `dataset_h5.py` 和 `models.py` 分别提供数据加载与模型定义，无需同步其他模块的搜索核或分类权重。
+输出为 `latents.npz`、`embedding_umap.npz` 与 `latent_space_umap.png`。本目录的 `dataset_h5.py` 和 `models.py` 分别提供数据加载与模型定义。
 
 ---
 

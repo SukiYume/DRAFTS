@@ -1,6 +1,6 @@
 <h1 align="center">DRAFTS · 受控注入评估</h1>
 
-<p align="center"><strong>把已知脉冲注入同一段 FAST 背景，比较 DRAFTS 与 PRESTO 的探测结果。</strong></p>
+<p align="center"><strong>把已知脉冲注入同一段 FAST 背景，比较 DRAFTS 与 PRESTO 的探测结果。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
@@ -8,13 +8,13 @@
   <img alt="Baseline PRESTO" src="https://img.shields.io/badge/Baseline-PRESTO-9a6700?style=flat-square">
 </p>
 
-<p align="center"><a href="#评估流程">评估流程</a> · <a href="#安装与权重">安装与权重</a> · <a href="#生成注入数据">生成注入数据</a> · <a href="#搜索与对照">搜索与对照</a> · <a href="#结果解读">结果解读</a> · <a href="#独立运行与同步">独立运行与同步</a></p>
+<p align="center"><a href="#评估流程">评估流程</a> · <a href="#安装与权重">安装与权重</a> · <a href="#生成注入数据">生成注入数据</a> · <a href="#搜索与对照">搜索与对照</a> · <a href="#结果解读">结果解读</a></p>
 
 ---
 
 ## 评估流程
 
-`generate_injections.py` 生成带真值的 8 位与 2 位 FITS。两条搜索路径各自生成候选，评估时先聚类，再将事件与注入真值一对一匹配。探测统计和严格定位统计使用不同的 DM 容差。
+`generate_injections.py` 生成带真值的 8 位与 2 位 FITS。DRAFTS 和 PRESTO 分别搜索同一批数据，将候选聚类为事件，再与注入真值一对一匹配。
 
 ```mermaid
 flowchart LR
@@ -47,14 +47,14 @@ command -v rfifind prepsubband single_pulse_search.py
 
 ## 生成注入数据
 
-选择一个直接包含连续 `*-M01_????.fits` 的 8 位双偏振背景目录。所选文件的行数、采样间隔、通道数、偏振和频带等观测参数须一致。下面的短例使用编号 0011 至 0014 的四个文件。可先追加 `--dry-run` 检查文件和抽样真值。
+选择直接包含连续 `*-M01_????.fits` 的 8 位双偏振背景目录，各文件的观测参数须一致。下例使用编号 0011 至 0014 的文件，可先追加 `--dry-run` 检查输入和抽样真值。
 
 ```bash
 python generate_injections.py --background-dir /path/to/background_fits \
   --file-first 11 --file-last 14 --count 4 --output-root ./simdata --run-label demo
 ```
 
-`simdata/demo_raw8/` 和 `simdata/demo_packed2/` 各自包含 FITS、`run_config.json` 和 `truth_manifest.jsonl`。每条真值记录含注入编号、文件、DM、高频端到达采样点和时间分辨率。只生成 8 位文件可加 `--no-packed2`。
+`simdata/demo_raw8/` 和 `simdata/demo_packed2/` 各自包含 FITS、配置 `run_config.json` 和真值清单 `truth_manifest.jsonl`。只生成 8 位文件可加 `--no-packed2`。
 
 | 生成参数 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ python generate_injections.py --background-dir /path/to/background_fits \
 
 ## 搜索与对照
 
-两个脚本的前两个参数分别为输入目录和输出目录，也可用 `DATA_PATH`、`OUTPUT_DIR` 设置。默认输入为 `simdata/demo_raw8/`。比较量化方式时，将两条命令的输入一起切换到 `demo_packed2/`，并分别指定空输出目录。
+两个脚本依次接收输入目录和输出目录，也可用 `DATA_PATH`、`OUTPUT_DIR` 设置。默认输入为 `simdata/demo_raw8/`。评估 2 位数据时，两条命令都使用 `./simdata/demo_packed2`。
 
 ```bash
 GPUS=0 bash run_centernet.sh ./simdata/demo_raw8 ./results/demo_center
@@ -77,7 +77,7 @@ GPUS=0 WORKERS=1 bash run_presto.sh ./simdata/demo_raw8 ./results/demo_presto
 | CenterNet | `DM_MIN=0`、`DM_RANGE=2048`、`DM_STEP=0.5` | 区间为 [0, 2048)，宽度与步长之比须为 1,024 的正整数倍，入口 DM 门限为 90 |
 | CenterNet | `DET_PROB=0.30`、`CLASS_THRESHOLD=0.5` | 检测和二分类阈值 |
 | CenterNet | `TIME_FACTOR=8`、`BLOCK_SIZE=4096` | 每个搜索采样为 393.216 µs，每块 4,096 个搜索采样 |
-| PRESTO | `DM_MIN=100`、`DM_MAX=2000`、`DM_STEP=1` | 盲搜包含上界，步长须为有限正数，上限须大于等于下限 |
+| PRESTO | `DM_MIN=100`、`DM_MAX=2000`、`DM_STEP=1` | 默认搜索 100 至 2000 pc cm⁻³，包含上界 |
 | PRESTO | `THRESHOLD=3`、`WORKERS=1` | 单脉冲阈值与并行任务数，`PRESTO_SCRATCH_ROOT` 默认指向输出目录的 `scratch/` |
 
 > [!IMPORTANT]
@@ -85,15 +85,12 @@ GPUS=0 WORKERS=1 bash run_presto.sh ./simdata/demo_raw8 ./results/demo_presto
 
 ## 结果解读
 
-- **DRAFTS** 通过 `launch_search.py` 保存每段的 `candidate_manifests/*.jsonl`，包装脚本关闭 NPY 和绘图输出。`evaluate_results.py` 根据块首文件和块内采样偏移恢复全局到达时间，写出 `analysis/summary_metrics.json`、`matches.csv`、`false_positives.csv` 及分箱召回表。
-- **PRESTO** 通过 `presto_runtime/run_search.py` 从真值读取每文件采样数和时间分辨率。检查 `status/`、`events/`、`aggregate/summary.csv` 与 `run_summary.json`。存在失败任务时仍可能得到部分汇总，需同时检查退出状态。
-- 两条路径采用相同的**匹配口径**，默认源级 DM 容差为 60 pc cm⁻³，严格定位 DM 容差为 25 pc cm⁻³，时间容差为 30 ms。比较时记录量化方式、搜索网格及实际完成的文件范围。
+- **DRAFTS** 的分段候选见 `candidate_manifests/`。`analysis/` 下的 `summary_metrics.json`、`matches.csv` 和 `false_positives.csv` 分别给出汇总指标、真值匹配和误报。
+- **PRESTO** 的事件见 `events/`，汇总见 `aggregate/summary.csv` 和 `run_summary.json`。部分任务失败时也可能生成汇总，请结合 `status/` 核对实际完成范围。
 
-多批实验使用 `run_campaign.py` 组织批次和真值归档，`aggregate_results.py` 汇总各批统计。`--generate-only` 和 `--search-only` 分别用于生成与复用数据。需要保留完整注入 FITS 时使用 `--keep-injected-fits`。
+两条路径的默认时间容差均为 30 ms。探测统计允许 DM 误差最大为 60 pc cm⁻³，严格定位的上限为 25 pc cm⁻³。比较召回率时请核对量化方式、DM 网格和搜索覆盖范围。
 
-## 独立运行与同步
-
-`signal_injection.py` 和 `generate_injections.py` 来自 `dataset_generation/`。`search_runtime/` 内的搜索核与 `search_pipeline/` 逐字同步，gate 复用相同的模型加载和分段函数。检测模型与解码器来自 `object_detection/`，分类模型来自 `binary_classification/`。运行时均使用本目录副本。
+多批实验用 `run_campaign.py` 组织，`aggregate_results.py` 汇总统计。`--generate-only` 只生成数据，`--search-only` 复用已有数据。搜索后保留注入 FITS 需加 `--keep-injected-fits`。
 
 ---
 

@@ -1,6 +1,6 @@
 <h1 align="center">DRAFTS · 训练数据生成</h1>
 
-<p align="center"><strong>把模拟脉冲注入真实 FAST 背景，生成带中心标注的时间–DM 图。</strong></p>
+<p align="center"><strong>把模拟脉冲注入真实 FAST 背景，生成带中心标注的时间–DM 图。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
@@ -8,13 +8,13 @@
   <img alt="Output HDF5" src="https://img.shields.io/badge/Output-HDF5-555555?style=flat-square">
 </p>
 
-<p align="center"><a href="#生成流程">生成流程</a> · <a href="#安装与输入">安装与输入</a> · <a href="#快速开始">快速开始</a> · <a href="#参数与恢复">参数与恢复</a> · <a href="#输出格式">输出格式</a> · <a href="#独立运行与同步">独立运行与同步</a></p>
+<p align="center"><a href="#生成流程">生成流程</a> · <a href="#安装与输入">安装与输入</a> · <a href="#快速开始">快速开始</a> · <a href="#参数与恢复">参数与恢复</a> · <a href="#输出格式">输出格式</a></p>
 
 ---
 
 ## 生成流程
 
-每个场景共享一段背景和一组注入信号。程序在多个时间尺度和 DM 窗口下生成视图，用相同掩码处理注入图与背景图，按净响应计算正框。每张图使用 1,024 个 DM 试探值，相邻两行合为一个 DM 像素。
+`generate.sh` 为同一注入场景生成多个时间尺度和 DM 窗口的训练图。每张图用 1024 个 DM 试探值，相邻两行合为一个 DM 像素。程序对注入图与背景图应用相同掩码，按净响应标注脉冲。
 
 ```mermaid
 flowchart LR
@@ -23,6 +23,8 @@ flowchart LR
     C --> D["多尺度图像与标注"]
     D --> E["分片合并 · H5 和 JSON"]
 ```
+
+[`generate_injections.py`](generate_injections.py) 用于生成完整的 8 位和 2 位注入 FITS 及真值清单 `truth_manifest.jsonl`。
 
 ## 安装与输入
 
@@ -35,7 +37,7 @@ python -m pip install cupy-cuda12x
 
 `BACKGROUND_ROOTS` 指向一个或多个背景目录，以空格分隔。程序递归查找 `*-M01_????.fits`，按观测和文件名前缀分组。每组编号须连续，使用频率升序的 8 位 AA/BB 数据，通道数为 512 的整数倍，采样间隔须整除 49.152 µs 和 393.216 µs。
 
-默认每组首尾各跳过 10 个文件，中间至少保留 8 个。准备至少 28 个连续文件，运行时将路径替换为实际背景目录。
+每组默认至少需要 28 个连续文件，首尾各跳过 10 个，中间至少保留 8 个。
 
 ## 快速开始
 
@@ -53,9 +55,11 @@ python preview_multiscale.py --input ./trial/centernet_dataset_trial.h5 --count 
 DATASET_NAME=sim bash generate.sh "0,1" ./training_data
 ```
 
-`generate.sh` 先扫描背景，再按 GPU 数量轮流分配分片。所有进程成功后，`finalize_multiscale.py` 顺序合并图像和标注。训练与验证在读取 H5 时按场景切分。
+`generate.sh` 按 GPU 轮流分配分片，全部成功后由 `finalize_multiscale.py` 合并图像和标注。
 
 ## 参数与恢复
+
+训练图的全部 FRB 物理与采样参数集中在 [`multiscale_dataset.py`](multiscale_dataset.py) 顶部的常量和 `sampling_options()` 中。单次生成可在输出目录后追加选项，例如 `--dm-range 100 2000 --width-ms 1 20`。
 
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -68,7 +72,7 @@ DATASET_NAME=sim bash generate.sh "0,1" ./training_data
 | `--dm-range`、`--width-ms` | `5 4000`、`0.2 500` | 注入 DM 范围（pc cm⁻³）和脉宽范围（ms） |
 | `--packed2-fraction`、`--zero-dm-fraction` | `0.25`、`0.40` | 采用 2 位量化、启用零 DM 时间掩码的场景比例 |
 
-新任务使用空输出目录。工作进程中断且 `shards/manifest.json` 完整时，下面的单卡命令会跳过已有的完整分片。合并前检查同名前缀的 H5 和 JSON 两个目标均可写且尚未发布。
+新任务使用空输出目录。中断后若 `shards/manifest.json` 完整，可用下列命令在单卡上补齐缺失分片并合并。合并前确认目标 H5 和 JSON 文件尚未生成。
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python multiscale_dataset.py --output ./training_data --slot 0 --slots 1
@@ -92,10 +96,6 @@ python finalize_multiscale.py --output ./training_data --dataset-name sim --dele
 ```json
 {"0": [[152.0, 85.0, 32.0, 24.0]], "1": [[-1.0, -1.0, -1.0, -1.0]]}
 ```
-
-## 独立运行与同步
-
-`d-center-binary-core.py` 的掩码和消色散片段来自 `search_pipeline/` 的同名搜索核。需要输出完整注入 FITS 时使用 `generate_injections.py`。它和 `signal_injection.py` 与 `injection_benchmark/` 的同名脚本逐字同步，运行时只加载本目录代码。
 
 ---
 
