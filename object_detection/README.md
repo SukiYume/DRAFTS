@@ -24,6 +24,8 @@ CenterNet 从单通道时间–DM 图预测中心热图和亚像素偏移。验�
 python -m pip install -r requirements.txt
 ```
 
+[Hugging Face 检测数据](https://huggingface.co/datasets/TorchLight/DRAFTS/tree/main) 包含 `cent-data-*.zip` 和 `data_label.txt`。按 `save_name` 和 `freq_slice` 匹配 NPY 与标注。切分或缩放到 512 × 512 时，按相同变换换算标注框坐标。同一场景的图像写入同一 H5，使用相同的 `original_slice`。
+
 把训练 H5 放到 `Data/`，或用 `DATA_PATH` 指定目录。训练直接读取目录内 `*.h5` 的三个字段。
 
 | 字段 | 形状 | 约定 |
@@ -63,6 +65,8 @@ LOG_DIR=./logs/mixed bash train.sh "0" centernet-conv-tiny \
 ```
 
 ## 验证与权重
+
+使用 Hugging Face 上的 [CenterNet 检测器](https://huggingface.co/TorchLight/DRAFTS/resolve/main/object_best_model_centernet_conv_tiny_ema_v10.pth) 时，将下例的 `--weights` 指向下载的文件，保留 `--backbone convnext_tiny`。
 
 单卡示例将结果写入 `logs/logs_centernet_conv_tiny/`。在图形环境中用相同的骨干网络和数据划分抽查验证集前 30 张图，绿色标记真值中心，红色标记预测中心。
 

@@ -37,9 +37,9 @@ python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
 ```
 
-将 `object_best_model_centernet_conv_tiny_ema_v10.pth` 和 `binary_best_model_conv_small_ema.pth` 放入 `search_runtime/models/`，参见[权重说明](search_runtime/models/PUT_WEIGHTS_HERE.txt)。`DETECTOR_CKPT` 和 `CLASSIFIER_CKPT` 的相对路径从 `search_runtime/` 解析。
+从 [Hugging Face](https://huggingface.co/TorchLight/DRAFTS) 下载 [CenterNet 检测器](https://huggingface.co/TorchLight/DRAFTS/resolve/main/object_best_model_centernet_conv_tiny_ema_v10.pth) 和 [ConvNeXt Small 分类器](https://huggingface.co/TorchLight/DRAFTS/resolve/main/binary_best_model_conv_small_ema.pth)，保留原文件名，放入 `search_runtime/models/` 并按[权重清单](search_runtime/models/PUT_WEIGHTS_HERE.txt)核对 SHA-256。复用已有权重时，可用 `DETECTOR_CKPT` 和 `CLASSIFIER_CKPT` 指定绝对路径。相对路径从 `search_runtime/` 解析。
 
-PRESTO 对照需要 `rfifind`、支持 `-cuda` 的 `prepsubband` 和 `single_pulse_search.py`。运行前确认三个程序在当前环境中可用，并为消色散时间序列预留临时空间。
+[PRESTO](https://github.com/scottransom/presto) 对照需要 `rfifind`、支持 `-cuda` 的 `prepsubband` 和 `single_pulse_search.py`。运行前确认三个程序在当前环境中可用，并为消色散时间序列预留临时空间。
 
 ```bash
 command -v rfifind prepsubband single_pulse_search.py

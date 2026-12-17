@@ -24,6 +24,8 @@
 python -m pip install -r requirements.txt
 ```
 
+[Hugging Face 分类数据](https://huggingface.co/datasets/TorchLight/DRAFTS/tree/main) 中的 `class-data.zip` 按 `True/` 和 `False/` 存放 NPY。将两类切片分别写入 `True_FRB.h5` 和 `False_FRB.h5`，用原文件名填写 `names`，按图像写入顺序从 0 编排 `idx`。
+
 按下表在 `Data/` 中准备两类样本。程序读取其中已有的 H5，按文件名和 `idx` 去重。
 
 | 类别 | 文件名 | 标签 |
@@ -58,7 +60,7 @@ DATA_PATH=./Data LOG_DIR=./logs/multi bash train.sh "0,1" spp-tiny
 
 ## 推理与输出
 
-搜索默认使用 `small` 模型。推理脚本默认骨干网络为 `convnext_tiny`，使用单卡示例训练的权重时需指定 `convnext_small`。
+搜索默认使用 `small` 模型。推理脚本的默认骨干网络为 `convnext_tiny`。使用单卡示例训练的权重或 Hugging Face 上的 [ConvNeXt Small 分类器](https://huggingface.co/TorchLight/DRAFTS/resolve/main/binary_best_model_conv_small_ema.pth) 时，将 `--weights` 指向对应文件，并按下例指定 `convnext_small`。
 
 ```bash
 python binary_infer.py --data-path ./Data \

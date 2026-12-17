@@ -12,14 +12,28 @@
 
 ---
 
-在本目录运行命令。以下示例使用 Python 3.11、NVIDIA GPU 和 CUDA 12，PyTorch、torchvision 和 CuPy 需与 CUDA 环境匹配。
+在本目录运行命令。下例使用 Linux、Python 3.11、NVIDIA GPU 和 CUDA Toolkit 12.6。其他 CUDA 版本请按 [PyTorch](https://pytorch.org/get-started/locally/) 和 [CuPy](https://docs.cupy.dev/en/stable/install.html) 的说明选择对应构建。
 
 ```bash
+python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu126
 python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
 ```
 
+从 [Hugging Face](https://huggingface.co/TorchLight/DRAFTS) 下载预训练权重，保留原文件名。盲搜需要两份权重，固定 DM 搜索只需执行到第一个 `curl` 命令。下载后按[清单](models/PUT_WEIGHTS_HERE.txt)核对 SHA-256。
+
+```bash
+mkdir -p models
+base=https://huggingface.co/TorchLight/DRAFTS/resolve/main
+classifier=binary_best_model_conv_small_ema.pth
+detector=object_best_model_centernet_conv_tiny_ema_v10.pth
+curl -fL "$base/$classifier" -o "models/$classifier"
+curl -fL "$base/$detector" -o "models/$detector"
+```
+
 按 `源名/日期/` 存放连续编号的 PSRFITS，例如 `./observations/source/date/source_tracking-M01_0001.fits`。两种搜索都支持 2 位和 8 位数据，通道数须为 512 的整数倍。程序按 `-M01_` 等波束标识分组，跳过文件名含 `_N_`、`_W_` 或 `_F_` 的文件。
+
+盲搜用 `OBSFREQ`、`OBSBW` 和 `NCHAN` 构造频率轴，固定 DM 搜索读取 `DAT_FREQ`。接入 GBT 等其他望远镜的数据时，先核对文件名、频率轴、采样间隔 `TBIN` 和偏振排列，再用已知脉冲验证到达时间和 DM。
 
 ## 盲搜
 
@@ -47,7 +61,7 @@ log_file    = './blind.log'
 > [!WARNING]
 > 每次新搜索请使用独立的 `save_base` 和 `log_file`。入口会跳过日志中已完成的任务。整波束任务会先清空该波束的输出目录，按文件分段的任务会向候选清单追加记录。
 
-将检测器和分类器权重放入 `models/`，按[权重说明](models/PUT_WEIGHTS_HERE.txt)核对文件。以下是入口默认配置。使用自训权重时，分别填写模型名称和对应的权重路径。
+下列配置对应公开权重。使用自训权重时，同时调整模型名称和路径。
 
 ```python
 detector_type   = 'centernet_conv_tiny'
@@ -65,7 +79,7 @@ classifier_ckpt = './models/binary_best_model_conv_small_ema.pth'
 | `dm_min`、`dm_range`、`dm_step` | `0`、`4096`、`1` | 依次为起点、区间宽度和步长。搜索区间为 `[dm_min, dm_min + dm_range)`，试探数 `dm_range / dm_step` 须为 1024 的正整数倍 |
 | `dm_threshold`、`det_prob` | `10`、`0.45` | 候选 DM 和 CenterNet 置信度须分别高于这两个阈值 |
 | `block_size` | `4096` | 每张检测图覆盖的搜索采样点数，取 512 的正整数倍 |
-| `time_factor` | `8` | 搜索采样间隔为 `49.152 µs × time_factor`，默认 393.216 µs，须为原始采样间隔的整数倍 |
+| `time_factor` | `8` | 搜索采样间隔为 `49.152 µs × time_factor`，默认 393.216 µs。搜索间隔和 RFI 统计间隔（393.216 µs）均须为 `TBIN` 的整数倍 |
 | `section_num` | `32` | 任务总段数。单卡一次跑完全部任务时设为 `1` |
 | `rfi_filter`、`rfi_zero_dm_filter` | `True`、`False` | 默认屏蔽受射频干扰（RFI）影响的通道。两项均为 `True` 时还会屏蔽零 DM 干扰时段 |
 
@@ -75,11 +89,22 @@ classifier_ckpt = './models/binary_best_model_conv_small_ema.pth'
 CUDA_VISIBLE_DEVICES=0 python d-center-binary-gate.py 0
 ```
 
-原始和掩码时频图的正类概率都大于 0.5 时，程序将候选写到 `save_base/源名/CentData/日期/波束/`。`candidate_manifest.jsonl` 记录到达时间、DM、分数和文件路径，JPG 展示诊断图，NPY 保存时间–DM 数组。
+### 查看盲搜结果
+
+原始和掩码时频图的正类概率都大于 0.5 时，程序将候选写入 `save_base/源名/CentData/日期/波束/`。JPG 展示诊断图，NPY 保存时间–DM 数组。按下例将各波束的 `candidate_manifest.jsonl` 汇总为 CSV。
+
+```bash
+python c-manifest-summary.py --root ./runs/blind --csv ./candidates.csv
+```
+
+- `signal_mjd` 是候选到达时间（MJD），`toa_sec` 是相对当前处理块起点的秒数。`dm`、`det_score`、`class_score` 分别给出色散量、检测置信度和两次分类中较低的正类概率。
+- `freq_slice` 的 `0`、`1`、`2` 分别表示全带、低半带和高半带。同一脉冲可触发多条记录，按 `signal_mjd` 和 `dm` 交叉核对，再用 `jpg_path` 和 `npy_path` 查看候选。
+- `snr` 是掩码时频切片全频平均轮廓的峰值信噪比，同一切片的候选共用该值。
+- 显示 `0 pending` 时，核对输入目录、波束、段号和完成日志。示例中的 `blind_bad_fits.log` 记录读取失败并用窗口内采样补齐的文件。
 
 ## 固定 DM
 
-已知 DM 时，编辑 [`d-dm-time.py`](d-dm-time.py) 底部的 `ProcessConfig(...)` 和路径。程序按指定 DM 消色散，再对各时间尺度的时频切片分类。模型只需配置 `classifier_name` 和 `classifier_ckpt`，默认使用与盲搜相同的 ConvNeXt Small 分类器。
+已知目标 DM 或需要复查盲搜候选时，编辑 [`d-dm-time.py`](d-dm-time.py) 底部的 `ProcessConfig(...)` 和路径。程序按指定 DM 消色散，再对各时间尺度的时频切片分类。模型只需配置 `classifier_name` 和 `classifier_ckpt`，默认使用与盲搜相同的 ConvNeXt Small 分类器。
 
 | 参数 | 入口默认值 | 用法 |
 | --- | --- | --- |
@@ -100,7 +125,7 @@ beam_filter = 'M01'
 CUDA_VISIBLE_DEVICES=0 python d-dm-time.py 0
 ```
 
-输出位于 `save_base/源名/CalData/日期/波束/倍率/`。倍率 8 对应 `0008/`，目录内的 JPG 标出峰值时间，NPY 保存归一化时频图。
+输出位于 `save_base/源名/CalData/日期/波束/倍率/`。倍率 8 对应 `0008/`。JPG 文件名末尾是相对编号 `0001` 文件起点的峰值时间（秒），NPY 保存归一化时频图。
 
 ## PBS 批量提交
 
@@ -127,7 +152,7 @@ python s-pbsspt.py --script d-dm-time.py --nodes 1:2 --job-name fixed --dry-run
 
 - `t-blind-section.py` 和 `t-blind-batch.sh` 用于无 PBS 的单机盲搜测试，分别支持单段命令行配置和多卡批处理。
 - `t-binary-bench.sh` 比较 Tiny 和 Small 分类器的固定 DM 搜索结果，默认 `CLEAN_OUTPUT=1` 会清理对应任务的输出。
-- `c-data-check.py` 将每组 5 个 8 位 FITS 画成瀑布图。`c-manifest-summary.py` 将盲搜候选清单汇总为 CSV 或 JSON。
+- `c-data-check.py` 将每组 5 个 8 位 FITS 画成瀑布图。`c-manifest-summary.py` 可用 `--json` 另存候选清单。
 - `search_xzdata/` 中的 `run_fixed_dm_xz.sh` 按清单调度 `.fits.xz` 解压和固定 DM 作业，`fixed_dm_runner.py` 执行单段搜索。`extract_xz.sh` 也可独立按目录或文件列表解压。
 
 ---
