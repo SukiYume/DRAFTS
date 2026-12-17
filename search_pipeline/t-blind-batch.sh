@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Run t-blind-section.py across several datasets and GPU sections.
+# 在交互计算节点上对多个数据集与多块 GPU 并行调用 t-blind-section.py（默认参数与 d-center-binary-gate.py 一致）。
 #
-# Example, production-like CRAFTS search parameters:
-#   ROOT=/path/to/data_searching \
-#   OUTPUT_ROOT=/path/to/data_searching/outputs/blind \
-#   BEAM=all GPU_NUM=8 DM_THRESHOLD=10 BLOCK_SIZE=4096 DET_PROB=0.45 \
+# 示例：
+#   ROOT=/path/to/search_pipeline \
+#   OUTPUT_ROOT=/path/to/search_pipeline/outputs/blind \
+#   BEAM=all GPU_NUM=8 \
 #     bash t-blind-batch.sh /path/to/observations/source/date
 #
-# This direct launcher is for interactive compute nodes. On PBS-managed nodes,
-# use s-pbsspt.py instead.
+# PBS 集群节点请改用 s-pbsspt.py 提交作业。
 set -euo pipefail
 
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
@@ -25,8 +24,8 @@ GPU_NUM="${GPU_NUM:-8}"
 DM_MIN="${DM_MIN:-0}"
 DM_RANGE="${DM_RANGE:-4096}"
 DM_STEP="${DM_STEP:-1}"
-DM_THRESHOLD="${DM_THRESHOLD:-50}"
-BLOCK_SIZE="${BLOCK_SIZE:-8192}"
+DM_THRESHOLD="${DM_THRESHOLD:-10}"
+BLOCK_SIZE="${BLOCK_SIZE:-4096}"
 DET_PROB="${DET_PROB:-0.45}"
 TIME_FACTOR="${TIME_FACTOR:-8}"
 

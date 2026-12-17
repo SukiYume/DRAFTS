@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Compare fixed-DM binary classifiers on a small curated set.
+# 在小规模观测样本集上对比不同固定 DM binary 分类器的真实输出。
 #
-# Examples:
+# 示例：
 #   bash t-binary-bench.sh
 #   bash t-binary-bench.sh --summarize-only
 set -Eeuo pipefail
@@ -25,14 +25,15 @@ LOG_DIR="$OUT_ROOT/_logs/$RUN_ID"
 mkdir -p "$LOG_DIR"
 
 summarize_results() {
-  ROOT_DIR="$ROOT_DIR" OUT_ROOT="$OUT_ROOT" "$PYTHON_BIN" - <<'PY'
+  OUT_ROOT="$OUT_ROOT" "$PYTHON_BIN" - <<'PY'
 import csv
 import json
+import os
 import re
 from collections import defaultdict
 from pathlib import Path
 
-out_root = Path(__import__("os").environ["OUT_ROOT"])
+out_root = Path(os.environ["OUT_ROOT"])
 
 models = ["binary_conv_tiny", "binary_conv_small"]
 observations = {
@@ -75,8 +76,7 @@ def load_keys(root: Path, rates):
             by_rate[rate] += 1
     return keys, by_rate
 
-def exact_metrics(pred, ref):
-    hit = len(pred & ref)
+def metrics(hit, pred, ref):
     precision = hit / len(pred) if pred else 0.0
     recall = hit / len(ref) if ref else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
@@ -109,20 +109,6 @@ def tolerant_match_count(pred, ref, tolerance=1):
         used[group].add(best)
         matches += 1
     return matches
-
-def tolerant_metrics(pred, ref, tolerance=1):
-    hit = tolerant_match_count(pred, ref, tolerance=tolerance)
-    precision = hit / len(pred) if pred else 0.0
-    recall = hit / len(ref) if ref else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-    return {
-        "pred_total": len(pred),
-        "ref_total": len(ref),
-        "matches": hit,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-    }
 
 summary = {"counts": [], "comparisons": []}
 keys = {}
@@ -164,8 +150,8 @@ for obs in observations:
             "observation": obs,
             "prediction": pred_name,
             "reference": ref_name,
-            "exact": exact_metrics(pred, ref),
-            "block_pm1": tolerant_metrics(pred, ref, tolerance=1),
+            "exact": metrics(len(pred & ref), pred, ref),
+            "block_pm1": metrics(tolerant_match_count(pred, ref, tolerance=1), pred, ref),
         }
         summary["comparisons"].append(row)
 
@@ -288,12 +274,12 @@ import torch
 
 root_dir = Path(os.environ["ROOT_DIR"])
 module_path = root_dir / "d-dm-time.py"
-spec = importlib.util.spec_from_file_location("d_dm_time_predown", module_path)
+spec = importlib.util.spec_from_file_location("d_dm_time", module_path)
 if spec is None or spec.loader is None:
     raise RuntimeError(f"Unable to import {module_path}")
-predown = importlib.util.module_from_spec(spec)
-sys.modules["d_dm_time_predown"] = predown
-spec.loader.exec_module(predown)
+search = importlib.util.module_from_spec(spec)
+sys.modules["d_dm_time"] = search
+spec.loader.exec_module(search)
 
 model_label = os.environ["MODEL_LABEL"]
 model_name = os.environ["MODEL_NAME"]
@@ -306,28 +292,31 @@ rates = np.array([int(x) for x in os.environ["RATES_CSV"].split(",") if x], dtyp
 dm = float(os.environ["DM_VALUE"])
 prob = float(os.environ["PROB"])
 
-print(json.dumps({
-    "event": "task_start",
+task = {
     "model_label": model_label,
     "model_name": model_name,
-    "ckpt": ckpt,
     "obs_id": obs_id,
     "data_path": data_path,
     "beam": beam,
     "dm": dm,
     "rates": rates.tolist(),
     "prob": prob,
+}
+print(json.dumps({
+    "event": "task_start",
+    **task,
+    "ckpt": ckpt,
     "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
     "torch_cuda_available": torch.cuda.is_available(),
     "torch_cuda_device_count": torch.cuda.device_count(),
 }, indent=2))
 
-model = predown.load_binary_classifier(
+model = search.load_binary_classifier(
     ckpt,
     model_type="ConvNeXtNet",
     model_name=model_name,
 )
-config = predown.ProcessConfig(
+config = search.ProcessConfig(
     DM=dm,
     prob=prob,
     classifier_batch_size=32,
@@ -335,7 +324,7 @@ config = predown.ProcessConfig(
     down_sampling_rate_list=rates,
 )
 
-file_lists = predown.organize_file_lists(data_path, beam)
+file_lists = search.organize_file_lists(data_path, beam)
 print(f"organized_file_lists={len(file_lists)}")
 if not file_lists:
     raise RuntimeError(f"No FITS files found for data_path={data_path!r}, beam={beam!r}")
@@ -343,7 +332,7 @@ if not file_lists:
 started = time.time()
 for identifier, fits_list, info in file_lists:
     print(f"processing identifier={identifier} files={len(fits_list)} info={info}")
-    predown.process_fits_list(fits_list, model, config, str(out_dir) + "/")
+    search.process_fits_list(fits_list, model, config, out_dir)
 
 counts = {}
 for rate in rates:
@@ -353,18 +342,7 @@ for rate in rates:
         "jpg": len(list(rate_dir.glob("*.jpg"))) if rate_dir.exists() else 0,
     }
 
-summary = {
-    "model_label": model_label,
-    "model_name": model_name,
-    "obs_id": obs_id,
-    "data_path": data_path,
-    "beam": beam,
-    "dm": dm,
-    "rates": rates.tolist(),
-    "prob": prob,
-    "elapsed_sec": time.time() - started,
-    "counts": counts,
-}
+summary = {**task, "elapsed_sec": time.time() - started, "counts": counts}
 (out_dir / "task_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 print(json.dumps({"event": "task_done", **summary}, indent=2))
 PY
@@ -389,13 +367,14 @@ declare -a TASK_NAMES=()
 TINY_CKPT="$ROOT_DIR/models/binary_best_model_conv_tiny_ema.pth"
 SMALL_CKPT="$ROOT_DIR/models/binary_best_model_conv_small_ema.pth"
 
-run_task 0 binary_conv_tiny  convnext_tiny  "$TINY_CKPT"  observation_a /path/to/observations/source_a/date 510 8 M01
-run_task 1 binary_conv_tiny  convnext_tiny  "$TINY_CKPT"  observation_b /path/to/observations/source_b/date 220 8 M01
-run_task 2 binary_conv_tiny  convnext_tiny  "$TINY_CKPT"  observation_c /path/to/observations/source_c/date 22  2,4,8,16,32,64,128,256,512,1024 M01
+# The observation IDs name the output directories and must match the keys of `observations` in summarize_results.
+run_task 0 binary_conv_tiny  convnext_tiny  "$TINY_CKPT"  FRB180301A_20260430_M01    /path/to/observations/source_a/date 510 8 M01
+run_task 1 binary_conv_tiny  convnext_tiny  "$TINY_CKPT"  FRB20220912A_20230926_M01  /path/to/observations/source_b/date 220 8 M01
+run_task 2 binary_conv_tiny  convnext_tiny  "$TINY_CKPT"  CHIMEJ0630+25_20260214_M01 /path/to/observations/source_c/date 22  2,4,8,16,32,64,128,256,512,1024 M01
 
-run_task 3 binary_conv_small convnext_small "$SMALL_CKPT" observation_a /path/to/observations/source_a/date 510 8 M01
-run_task 4 binary_conv_small convnext_small "$SMALL_CKPT" observation_b /path/to/observations/source_b/date 220 8 M01
-run_task 5 binary_conv_small convnext_small "$SMALL_CKPT" observation_c /path/to/observations/source_c/date 22  2,4,8,16,32,64,128,256,512,1024 M01
+run_task 3 binary_conv_small convnext_small "$SMALL_CKPT" FRB180301A_20260430_M01    /path/to/observations/source_a/date 510 8 M01
+run_task 4 binary_conv_small convnext_small "$SMALL_CKPT" FRB20220912A_20230926_M01  /path/to/observations/source_b/date 220 8 M01
+run_task 5 binary_conv_small convnext_small "$SMALL_CKPT" CHIMEJ0630+25_20260214_M01 /path/to/observations/source_c/date 22  2,4,8,16,32,64,128,256,512,1024 M01
 
 printf '%s\n' "${PIDS[@]}" > "$LOG_DIR/pids.txt"
 printf '%s\n' "${TASK_NAMES[@]}" > "$LOG_DIR/tasks.txt"

@@ -1,10 +1,10 @@
-# Common CPU-side dependencies for data generation, model training,
-# inference, and search orchestration.
+# 仓库通用 CPU 侧 Python 依赖（覆盖数据生成、模型训练、推理与搜索调度）
 numpy
 pandas
 scipy
 scikit-image
 scikit-learn
+umap-learn
 h5py
 astropy
 matplotlib
@@ -17,6 +17,5 @@ ultralytics
 torch
 torchvision
 
-# GPU search entry points also require a CuPy package matching the installed
-# CUDA toolkit (for example, cupy-cuda12x). Install that package separately.
-# The optional Numba benchmark backend additionally requires numba.
+# GPU 数据生成与搜索入口还需按本机 CUDA toolkit 单独安装匹配的 CuPy（如 cupy-cuda12x）。
+# injection_benchmark 可选安装 fitsio 以加速 FITS 写入。

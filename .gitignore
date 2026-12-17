@@ -1,5 +1,6 @@
 # Python caches and tooling
 __pycache__/
+.cache/
 *.py[cod]
 *$py.class
 .pytest_cache/
@@ -38,13 +39,6 @@ Desktop.ini
 *.npz
 /object_detection/Data/*_annotations.json
 /binary_classification/Data/
-/dataset_generation/rawdata/
-/dataset_generation/shards_*/
-/dataset_generation/*.config.json
-/dataset_generation/*.metadata.jsonl
-/dataset_generation/*.inspect.json
-/dataset_generation/*_visual_inspect.json
-/dataset_generation/*_contact.png
 
 # Model checkpoints and exported runtimes
 *.pth
@@ -55,13 +49,18 @@ Desktop.ini
 
 # Training, search, and batch runtime state
 *.log
+logs/
 *.pid
 *.logpath
 *.status
 wandb/
 checkpoints/
 shards_*/
-/binary_classification/logs/
+shards/
+/dataset_generation/output/
+/dataset_generation/simdata/
+/dataset_generation/**/centernet_dataset_*_annotations.json
+/object_detection/work/
 /object_detection/logs*/
 /binary_classification/binary_predictions.csv
 /search_pipeline/c-candidates.csv
@@ -71,6 +70,8 @@ shards_*/
 /search_pipeline/pbsspt/
 /search_pipeline/search_xzdata/run_frb190417.sh
 /search_pipeline/search_xzdata/units_frb190417.tsv
+/search_pipeline/d-center-main.py
+/search_pipeline/CODE_*.md
 
 # Local-only or retired code/results
 /search_pipeline/legacy/
@@ -82,11 +83,9 @@ shards_*/
 /binary_classification/resolution_eval_*/
 /output/
 /upgrade_plan.md
+/work/
 
 # Injection benchmark boundary: keep only benchmark/runtime code
-/injection_benchmark/aastex702/
-/injection_benchmark/code_paper/
-/injection_benchmark/notes/
 /injection_benchmark/results/
 /injection_benchmark/runs/
 /injection_benchmark/simdata/

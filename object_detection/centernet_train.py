@@ -1,703 +1,519 @@
 # fmt: off
 
-"""CenterNet detector training: 单卡 / 单机多卡 DDP / CPU 通用。
+# CenterNet 检测器训练：支持单卡、单机多卡 DDP 与 CPU，内置 NCCL 通信预检、ForeachModelEMA、分片验证与 SWA 权重平均。
+#   1. 配置校验与分布式初始化，将临时目录固定在项目内以避免 NFS 清理异常。
+#   2. 按文件和物理场景 切分 train / val；DDP 下训练用 DistributedSampler，验证用不补齐的 ShardSampler 分片并汇总到 rank 0。
+#   3. 支持 --init-weights 纯权重初始化与 --resume 完整续训，末 close_mosaic_epochs 关闭 mosaic 对齐单图分布。
+#   4. 按 EMA 召回优先总分挑 best，并在训练末尾对最后 swa_last_n 个 EMA 权重求均值输出 swa_model_ema.pth。
+# 输出：log_dir 下的 args.json、logs_centernet.json、每轮原模型与 EMA 权重、best_model(_ema).pth、last_checkpoint.pth、swa_model_ema.pth。
+# 运行：python centernet_train.py；多卡使用 ./train.sh "<gpus>" centernet-conv-tiny 或 --launch-distributed N。
 
-训练流程：
-  - EMA + timm cosine + warmup 调度
-  - close-mosaic 收尾（最后若干 epoch 关掉 mosaic 拼图）
-  - 每 epoch 在验证集上对 EMA 和原模型都跑一次评估
-  - 用召回优先 score 挑 best checkpoint：
-    ``0.50*recall + 0.20*precision + 0.30*center_quality``
-  - 完整 checkpoint + ``--resume`` 续训
-
-启动方式：
-  * 单卡：``python centernet_train.py``
-  * DDP：``torchrun --nproc_per_node=N centernet_train.py``
-  分布式专用代码都以 ``world_size > 1`` 为前置条件，未启动 DDP 时自动退化为单卡路径。
-"""
-
-import argparse
-import json
-import os
-import random
+import os, sys, json, random, signal, argparse, tempfile, subprocess
 from collections import deque
 from datetime import timedelta
+from functools import partial
+from multiprocessing import resource_sharer, util as multiprocessing_util
 
+import cv2
 import numpy as np
+from tqdm import tqdm
+
+cv2.setNumThreads(0)
+
 import torch
 import torch.distributed as dist
-from centernet_data import H5CenterNetDataset, centernet_collate_fn, get_train_val
-from centernet_eval import evaluate_metrics
-from centernet_model import build_centernet_model, compute_loss
 from timm.scheduler import CosineLRScheduler
 from torch.amp import GradScaler, autocast
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
-from tqdm import tqdm
 from ultralytics.utils.torch_utils import ModelEMA
+
+from centernet_data import H5CenterNetDataset, centernet_collate_fn, get_train_val
+from centernet_eval import decode_centernet_outputs, match_batch, summarize_metrics
+from centernet_model import build_centernet_model, compute_loss
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# ---------------------------------------------------------------------------
-# 1. 通用辅助：随机种子 / 分布式 / 设备
-# ---------------------------------------------------------------------------
 
-
-def setup_seed(seed):
-    """统一设置 Python random、numpy、torch（CPU + 所有 CUDA 设备）的随机种子。
-
-    train DataLoader 的 shuffle 用全局 torch RNG（已被此处 :func:`torch.manual_seed`
-    播种）；DataLoader worker 内的随机性另由 :func:`_make_worker_init_fn` 单独散播。
-    """
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-
-
-def setup_distributed():
-    """读取 torchrun 注入的环境变量；未启动 DDP 时返回 (0, 0, 1)，主流程退化为单卡。"""
-    if "RANK" not in os.environ:
-        return 0, 0, 1
-    rank       = int(os.environ["RANK"])
-    local_rank = int(os.environ["LOCAL_RANK"])
-    world_size = int(os.environ["WORLD_SIZE"])
-    backend    = "nccl" if torch.cuda.is_available() else "gloo"
-    kwargs     = {"backend": backend, "timeout": timedelta(minutes=30)}
-    if torch.cuda.is_available():
-        torch.cuda.set_device(local_rank)
-        kwargs["device_id"] = local_rank
-    dist.init_process_group(**kwargs)
-    return rank, local_rank, world_size
-
-
+# 跨 rank 屏障同步；单进程直接返回
 def sync_barrier(local_rank):
-    """跨 rank 同步；非 DDP 场景是 no-op。"""
-    if not dist.is_initialized():
-        return
+
+    if not dist.is_initialized(): return
     if torch.cuda.is_available():
         dist.barrier(device_ids=[local_rank])
     else:
         dist.barrier()
 
 
-def _pick_device(args, local_rank, world_size):
-    """DDP 用 local_rank；单卡尊重 --device；显式 cpu 或无 CUDA 时回退到 CPU。"""
-    if args.device == "cpu" or not torch.cuda.is_available():
-        return torch.device("cpu")
-    if world_size > 1:
-        return torch.device(f"cuda:{local_rank}")
-    if args.device:
-        return torch.device(f"cuda:{args.device}")
-    return torch.device("cuda")
+# DataLoader worker 初始化：退出时先关闭资源共享线程防 NFS .nfs 占用，关闭 OpenCV/PyTorch 子线程池防高核机线程耗尽，再按 (seed, rank, worker) 分散随机流
+def init_worker(worker_id, rank, base_seed):
+
+    multiprocessing_util.Finalize(None, resource_sharer.stop, exitpriority=10)
+    cv2.setNumThreads(0)
+    torch.set_num_threads(1)
+    seed = (int(base_seed) * 10007 + int(rank) * 1009 + int(worker_id)) % (2 ** 31 - 1)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.manual_seed(seed)
 
 
-def _make_worker_init_fn(rank, base_seed):
-    """显式分散 DataLoader worker 的 numpy/random/torch 随机序列。"""
+# 剥除 DDP 包装返回原始模型
+def unwrap(model):
 
-    def init(worker_id):
-        seed = (int(base_seed) * 10007 + int(rank) * 1009 + int(worker_id)) % (
-            2**31 - 1
-        )
-        np.random.seed(seed)
-        random.seed(seed)
-        torch.manual_seed(seed)
-
-    return init
+    return model.module if hasattr(model, 'module') else model
 
 
-# ---------------------------------------------------------------------------
-# 2. 数据：train (DDP 分片) / val (DDP 分片) / eval (rank 0 独占)
-# ---------------------------------------------------------------------------
+# 使用 foreach 批量原地更新的 ModelEMA：每步仅发射 3 个 kernel，数值与逐张量更新一致
+class ForeachModelEMA(ModelEMA):
+
+    def __init__(self, model, **kwargs):
+
+        super().__init__(model, **kwargs)
+        self.tensor_lists = None
+
+    def update(self, model):
+
+        if not self.enabled: return
+        self.updates += 1
+        d             = self.decay(self.updates)
+        if self.tensor_lists is None:
+            ema_state, model_state = self.ema.state_dict(), unwrap(model).state_dict()
+            keys                   = [k for k, v in ema_state.items() if v.dtype.is_floating_point]
+            self.tensor_lists      = ([ema_state[k] for k in keys], [model_state[k] for k in keys])
+        ema_tensors, model_tensors = self.tensor_lists
+        torch._foreach_mul_(ema_tensors, d)
+        torch._foreach_add_(ema_tensors, torch._foreach_mul(model_tensors, 1 - d))
 
 
-def _build_loaders(args, rank, world_size):
-    train_df, val_df = get_train_val(
-        args.data_path, train_ratio=args.train_ratio, seed=args.seed
-    )
-    common = dict(
-        imgsz         = args.imgsz,
-        down_ratio    = args.down_ratio,
-        max_objs      = args.max_objs,
-        center_radius = args.center_radius,
-    )
-    train_data = H5CenterNetDataset(train_df, val=False, **common)
-    val_data   = H5CenterNetDataset(val_df, val=True, **common)
+# 构造非有限数值异常
+def non_finite_error(stage, rank, global_step):
 
-    train_sampler = (
-        DistributedSampler(train_data, num_replicas=world_size, rank=rank, shuffle=True)
-        if world_size > 1
-        else None
-    )
-    val_sampler = (
-        DistributedSampler(val_data, num_replicas=world_size, rank=rank, shuffle=False)
-        if world_size > 1
-        else None
-    )
-    worker_init_fn = (
-        _make_worker_init_fn(rank, args.seed) if args.num_workers > 0 else None
-    )
-    loader_kw = dict(
-        num_workers        = args.num_workers,
-        pin_memory         = torch.cuda.is_available(),
-        collate_fn         = centernet_collate_fn,
-        persistent_workers = args.num_workers > 0,
-        worker_init_fn     = worker_init_fn,
-    )
-    train_loader = DataLoader(
-        train_data,
-        batch_size = args.batch_size,
-        shuffle    = train_sampler is None,
-        sampler    = train_sampler,
-        drop_last  = True,
-        **loader_kw,
-    )
-    val_loader = DataLoader(
-        val_data,
-        batch_size = args.batch_size,
-        shuffle    = False,
-        sampler    = val_sampler,
-        **loader_kw,
-    )
-
-    # rank 0 独占的非分布式 eval loader：让中心距离匹配/F1/score 在完整验证集上跑一次；
-    # 只迭代一次/epoch，不需要常驻 worker
-    val_eval_loader = None
-    if rank == 0:
-        val_eval_loader = DataLoader(
-            val_data,
-            batch_size = args.batch_size,
-            shuffle    = False,
-            **{**loader_kw, "persistent_workers": False},
-        )
-    return train_data, train_loader, train_sampler, val_loader, val_eval_loader
+    return FloatingPointError(f'Non-finite {stage}; rank={rank}, global_step={global_step}. Training stopped before optimizer update.')
 
 
-# ---------------------------------------------------------------------------
-# 3. 单 epoch 训练 / 验证循环
-# ---------------------------------------------------------------------------
+# 跨 rank 一次 all_reduce + 一次 H2D 检查全部张量有限性，并同步取回日志标量
+def require_finite(checks, values, rank, global_step):
+
+    flags = torch.stack([torch.isfinite(value).all() for _, value in checks]).to(torch.int32)
+    if dist.is_initialized(): dist.all_reduce(flags, op=dist.ReduceOp.MIN)
+    host = torch.cat([flags.double(), torch.stack(values).double()]).tolist()
+    for (stage, _), ok in zip(checks, host):
+        if not ok: raise non_finite_error(stage, rank, global_step)
+
+    return host[len(checks):]
 
 
-def run_epoch(
-    model,
-    loader,
-    optimizer,
-    device,
-    scaler,
-    amp_enabled,
-    train_mode,
-    rank,
-    args,
-    scheduler=None,
-    global_step=0,
-    ema=None,
-):
-    """跑一个 epoch；返回该 rank 上的累加 (loss/hm/offset/count) 与更新后的 global_step。"""
-    model.train() if train_mode else model.eval()
-    tag  = "Train" if train_mode else "Valid"
-    pbar = tqdm(loader, dynamic_ncols=True, ascii=True, disable=(rank != 0), desc=tag)
+# 将 batch 中的张量异步搬到目标设备，列表字段留在 CPU
+def to_device(batch, device):
 
-    sums = {
-        k: torch.zeros(1, dtype=torch.float64, device=device)
-        for k in ("loss", "hm", "offset", "count")
-    }
+    return {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
 
+
+# AMP 前向计算输出与 CenterNet 损失
+def forward_loss(model, batch, amp_enabled, args):
+
+    with autocast('cuda', enabled=amp_enabled, dtype=getattr(torch, args.amp_dtype)):
+        outputs     = model(batch['img'])
+        loss, parts = compute_loss(outputs, batch, args.hm_weight, args.offset_weight, args.hm_pos_weight, args.hm_neg_weight)
+
+    return outputs, loss, parts
+
+
+# 按样本数累加 [loss, hm, offset, count] 并刷新 rank 0 进度条
+def accumulate(sums, values, bs, pbar, tag, rank):
+
+    for i, value in enumerate(values): sums[i] += value * bs
+    sums[3] += bs
+    if rank == 0: pbar.set_description(f'{tag} [loss={sums[0] / sums[3]:.4f}][hm={sums[1] / sums[3]:.4f}][off={sums[2] / sums[3]:.4f}]', refresh=False)
+
+
+# 训练单个 epoch，返回本 rank 的 [loss, hm, offset, count] 与更新后的 global_step
+def train_one_epoch(model, loader, optimizer, device, scaler, amp_enabled, rank, args, scheduler, global_step, ema):
+
+    model.train()
+    pbar = tqdm(loader, dynamic_ncols=True, ascii=True, disable=(rank != 0), desc='Train')
+    sums = [0.0] * 4
     for batch in pbar:
-        batch = {
-            k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
-            for k, v in batch.items()
-        }
-        bs = batch["img"].shape[0]
-
-        if train_mode:
-            optimizer.zero_grad(set_to_none=True)
-
-        with torch.set_grad_enabled(train_mode):
-            with autocast("cuda", enabled=amp_enabled):
-                outputs = model(batch["img"])
-                loss, parts = compute_loss(
-                    outputs,
-                    batch,
-                    args.hm_weight,
-                    args.offset_weight,
-                    args.hm_pos_weight,
-                    args.hm_neg_weight,
-                )
-
-            if train_mode:
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
-                scaler.step(optimizer)
-                scaler.update()
-                if ema is not None:
-                    ema.update(model)
-                if scheduler is not None:
-                    global_step += 1
-                    scheduler.step_update(global_step)
-
-        # compute_loss 返回的是「按本 batch 正样本数归一」的标量；
-        # 累加时按 batch size 加权，得到整集的样本加权平均（仅用于日志）。
-        sums["loss"] += loss.detach().double() * bs
-        sums["hm"] += parts["hm"].double() * bs
-        sums["offset"] += parts["offset"].double() * bs
-        sums["count"] += bs
-
-        if rank == 0:
-            n = max(sums["count"].item(), 1.0)
-            pbar.set_description(
-                f"{tag} [loss={sums['loss'].item() / n:.4f}]"
-                f"[hm={sums['hm'].item() / n:.4f}]"
-                f"[off={sums['offset'].item() / n:.4f}]"
-            )
+        batch = to_device(batch, device)
+        optimizer.zero_grad(set_to_none=True)
+        _, loss, parts = forward_loss(model, batch, amp_enabled, args)
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+        checks    = [('Train loss', loss)] + ([] if scaler.is_enabled() else [('gradient norm', grad_norm)])
+        values    = require_finite(checks, (loss.detach(), parts['hm'], parts['offset']), rank, global_step)
+        scaler.step(optimizer)
+        scaler.update()
+        if scaler.is_enabled() and scaler.get_scale() < 1.0: raise FloatingPointError(f'AMP loss scale collapsed to {scaler.get_scale():g}; rank={rank}, global_step={global_step}. Gradients keep overflowing in FP16.')
+        ema.update(model)
+        global_step += 1
+        scheduler.step_update(global_step)
+        accumulate(sums, values, batch['img'].shape[0], pbar, 'Train', rank)
 
     return sums, global_step
 
 
-def _reduce_and_avg(sums, world_size):
-    """对 sums 做 AllReduce 后按 count 求平均；返回不含 count 的 dict。"""
+# 跨 rank 对浮点累加列表做 AllReduce 求和
+def all_reduce_sum(values, device, world_size):
+
+    totals = torch.tensor(values, dtype=torch.float64, device=device)
+    if world_size > 1: dist.all_reduce(totals, op=dist.ReduceOp.SUM)
+
+    return totals.tolist()
+
+
+# 将 [loss, hm, offset, count] 换算为样本均值
+def average_losses(totals):
+
+    n = max(totals[3], 1.0)
+
+    return {'loss': totals[0] / n, 'hm': totals[1] / n, 'offset': totals[2] / n}
+
+
+# 无重复补齐的验证集分片采样器：各 rank 覆盖互不相交的下标并集等于全集
+class ShardSampler(torch.utils.data.Sampler):
+
+    def __init__(self, length, rank, world_size):
+
+        self.indices = range(rank, length, world_size)
+
+    def __iter__(self):
+
+        return iter(self.indices)
+
+    def __len__(self):
+
+        return len(self.indices)
+
+
+# 分片验证：单遍遍历同时计算验证损失与 EMA / 原模型检测指标，汇总到 rank 0
+@torch.no_grad()
+def validate(model, ema_model, loader, device, amp_enabled, rank, world_size, args, global_step):
+
+    raw = unwrap(model)
     if world_size > 1:
-        for v in sums.values():
-            dist.all_reduce(v, op=dist.ReduceOp.SUM)
-    n = max(sums["count"].item(), 1.0)
-    return {k: (sums[k].item() / n) for k in ("loss", "hm", "offset")}
+        for buffer in (*raw.buffers(), *ema_model.buffers()): dist.broadcast(buffer, src=0)
+    model.eval()
+    decode_kw = dict(conf_thr=args.eval_conf, topk=args.topk, down_ratio=args.down_ratio)
+    sums      = [0.0] * 4
+    matches   = {'ema': [], 'raw': []}
+    n_gt      = 0
+    indices   = iter(loader.sampler)
+    pbar      = tqdm(loader, dynamic_ncols=True, ascii=True, disable=(rank != 0), desc='Valid')
 
+    for batch in pbar:
+        batch                = to_device(batch, device)
+        batch_indices        = [next(indices) for _ in batch['meta']]
+        n_gt                += sum(len(gt_centers) for gt_centers in batch['gt_centers'])
+        outputs, loss, parts = forward_loss(raw, batch, amp_enabled, args)
+        for tag, net in (('raw', raw), ('ema', ema_model)):
+            decoded = decode_centernet_outputs(outputs if tag == 'raw' and not amp_enabled else net(batch['img']), **decode_kw)
+            for index, match in zip(batch_indices, match_batch(decoded, batch['gt_centers'], args.dist_thr)):
+                if match is not None: matches[tag].append((index, match))
+        accumulate(sums, torch.stack([loss.detach(), parts['hm'], parts['offset']]).double().tolist(), len(batch_indices), pbar, 'Valid', rank)
 
-# ---------------------------------------------------------------------------
-# 4. checkpoint
-# ---------------------------------------------------------------------------
+    totals = all_reduce_sum(sums, device, world_size)
+    if not np.isfinite(totals[0]): raise non_finite_error('Valid loss', rank, global_step)
+    val_avg = average_losses(totals)
 
-
-def _unwrap(model):
-    """剥掉可能的 DDP 包装，返回原始模型。"""
-    return model.module if hasattr(model, "module") else model
-
-
-def _save_checkpoint(
-    path, model, ema, optimizer, scheduler, scaler, epoch, global_step, best_score, logs
-):
-    """完整 checkpoint：足够 ``--resume`` 继续训练。"""
-    torch.save(
-        {
-            "epoch": epoch + 1,
-            "global_step": global_step,
-            "best_score": best_score,
-            "model_state_dict": _unwrap(model).state_dict(),
-            "ema_state_dict": ema.ema.state_dict(),
-            "ema_updates": ema.updates,
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "scaler_state_dict": scaler.state_dict(),
-            "logs": logs,
-        },
-        path,
-    )
-
-
-def _resume_from(
-    path, model, ema, optimizer, scheduler, scaler, device, steps_per_epoch
-):
-    """从 :func:`_save_checkpoint` 写出的 dict 续训；返回 (start_epoch, global_step, best_score, logs)。"""
-    ckpt = torch.load(path, map_location=device)
-    base = _unwrap(model)
-
-    if isinstance(ckpt, dict) and "model_state_dict" in ckpt:
-        base.load_state_dict(ckpt["model_state_dict"], strict=True)
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        scaler.load_state_dict(ckpt["scaler_state_dict"])
-        start_epoch = int(ckpt.get("epoch", 0))
-        global_step = int(ckpt.get("global_step", start_epoch * steps_per_epoch))
-        best_score  = float(ckpt.get("best_score", -float("inf")))
-        logs        = ckpt.get("logs", [])
-        if "ema_state_dict" in ckpt:
-            ema.ema.load_state_dict(ckpt["ema_state_dict"])
-            ema.updates = int(ckpt.get("ema_updates", 0))
+    if world_size == 1:
+        gathered = [(matches, n_gt)]
     else:
-        # 兼容只存了 state_dict 的旧文件
-        base.load_state_dict(ckpt, strict=True)
-        start_epoch, global_step, best_score, logs = 0, 0, -float("inf"), []
+        gathered = [None] * world_size if rank == 0 else None
+        dist.gather_object((matches, n_gt), gathered, dst=0)
+    if rank != 0: return val_avg, None, None
 
-    return start_epoch, global_step, best_score, logs
+    total_gt, metrics = sum(part_gt for _, part_gt in gathered), {}
+    for tag in ('ema', 'raw'):
+        ordered      = sorted((item for part, _ in gathered for item in part[tag]), key=lambda item: item[0])
+        metrics[tag] = summarize_metrics([match for _, match in ordered], total_gt, args.dist_thr)
+
+    return val_avg, metrics['ema'], metrics['raw']
 
 
-# ---------------------------------------------------------------------------
-# 5. 主流程
-# ---------------------------------------------------------------------------
+# 将 state_dict 张量转为默认连续布局后再保存（消除 channels_last 步长差异）
+def plain_state(module):
+
+    state = module.state_dict()
+    for key, value in state.items(): state[key] = value.contiguous()
+
+    return state
 
 
-def main(args):
-    setup_seed(args.seed)
-    rank, local_rank, world_size = setup_distributed()
-    device                       = _pick_device(args, local_rank, world_size)
+# 单机多卡启动前验证 NCCL 通信；首次失败或超时后自动禁用 P2P/IB 重试
+def launch_distributed():
+
+    launch = argparse.ArgumentParser(add_help=False)
+    launch.add_argument('--launch-distributed', type=int, required=True)
+    launch.add_argument('--comm-timeout', type=int, default=180)
+    config, training_args = launch.parse_known_args()
+    if config.launch_distributed < 1 or config.comm_timeout < 1: launch.error('进程数与通信预检超时必须为正整数')
+    if config.launch_distributed == 1:
+        sys.argv[1:] = training_args
+
+        return
+
+    torchrun = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--nproc-per-node', str(config.launch_distributed), os.path.abspath(__file__)]
+    env      = os.environ.copy()
+    for attempt in range(2):
+        print(f'[通信预检] {"默认配置" if attempt == 0 else "兼容配置：关闭 NCCL P2P 和 IB"}', flush=True)
+        process = subprocess.Popen(torchrun + ['--probe-distributed'], env=env, start_new_session=True)
+        try:
+            status = process.wait(timeout=config.comm_timeout)
+        except subprocess.TimeoutExpired:
+            print('[通信预检] 超时，结束预检进程组', flush=True)
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            status = 1
+        if status == 0: break
+        if attempt == 1: raise SystemExit(f'兼容配置的通信预检失败，退出码 {status}')
+        env.update(NCCL_P2P_DISABLE='1', NCCL_IB_DISABLE='1')
+    print('[通信预检] 通过，启动训练', flush=True)
+    os.execvpe(sys.executable, torchrun + training_args, env)
+
+
+# 完整训练与验证流程
+def train(args):
+
+    # 1. 配置校验、工作目录与分布式初始化
+    errors = []
+    if not 0 <= args.start_epoch < args.epochs: errors.append(f'start_epoch 须位于 [0, {args.epochs}) 内，当前 {args.start_epoch}')
+    if args.start_epoch and not args.init_weights: errors.append('--start-epoch 需要同时指定 --init-weights')
+    if not 0 <= args.warmup_epochs < args.epochs - args.start_epoch: errors.append(f'warmup_epochs 须小于本次训练轮数，当前 {args.warmup_epochs}')
+    if errors: raise ValueError('；'.join(errors))
+
+    work_dir             = os.path.abspath(args.work_dir)
+    os.makedirs(work_dir, exist_ok=True)
+    os.environ['TMPDIR'] = work_dir
+    tempfile.tempdir     = work_dir
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(args.seed)
+
+    rank, local_rank, world_size = 0, 0, 1
+    if 'RANK' in os.environ:
+        rank, local_rank, world_size = int(os.environ['RANK']), int(os.environ['LOCAL_RANK']), int(os.environ['WORLD_SIZE'])
+        kwargs                       = {'backend': 'nccl' if torch.cuda.is_available() else 'gloo', 'timeout': timedelta(minutes=30)}
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            kwargs['device_id'] = torch.device('cuda', local_rank)
+        dist.init_process_group(**kwargs)
+
+    if args.device == 'cpu' or not torch.cuda.is_available():
+        device = torch.device('cpu')
+    elif world_size > 1:
+        device = torch.device(f'cuda:{local_rank}')
+    else:
+        device = torch.device(f'cuda:{args.device}' if args.device else 'cuda')
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32       = True
+        torch.backends.cudnn.benchmark        = True
 
-    log_name = args.backbone.replace("convnext_", "conv_")
-    log_dir  = args.log_dir or os.path.join(BASE_DIR, "logs", f"logs_centernet_{log_name}")
-    if rank == 0:
-        os.makedirs(log_dir, exist_ok=True)
-    if world_size > 1:
-        sync_barrier(local_rank)
+    log_dir = args.log_dir or os.path.join(BASE_DIR, 'logs', f"logs_centernet_{args.backbone.replace('convnext_', 'conv_')}")
+    if rank == 0: os.makedirs(log_dir, exist_ok=True)
+    if world_size > 1: sync_barrier(local_rank)
 
-    # ---- 数据 ----
-    train_data, train_loader, train_sampler, val_loader, val_eval_loader = (
-        _build_loaders(args, rank, world_size)
-    )
+    # 2. 构建数据集与 DataLoader
+    train_df, val_df = get_train_val(args.data_path, train_ratio=args.train_ratio, seed=args.seed, dataset_weights=args.dataset_weights, epoch_samples=args.epoch_samples)
+    common           = dict(imgsz=args.imgsz, down_ratio=args.down_ratio, max_objs=args.max_objs, center_radius=args.center_radius)
+    train_data       = H5CenterNetDataset(train_df, val=False, **common)
+    val_data         = H5CenterNetDataset(val_df, val=True, **common)
+    train_sampler    = DistributedSampler(train_data, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
+    val_sampler      = ShardSampler(len(val_data), rank, world_size)
+    loader_kw        = dict(num_workers=args.num_workers, pin_memory=torch.cuda.is_available(), collate_fn=centernet_collate_fn, persistent_workers=args.num_workers > 0, worker_init_fn=partial(init_worker, rank=rank, base_seed=args.seed) if args.num_workers > 0 else None)
+    train_loader     = DataLoader(train_data, batch_size=args.batch_size, shuffle=train_sampler is None, sampler=train_sampler, drop_last=True, **loader_kw)
+    val_loader       = DataLoader(val_data, batch_size=args.batch_size, shuffle=False, sampler=val_sampler, **loader_kw)
 
-    # ---- 模型 ----
-    # DDP + 预训练时多个 rank 会各自调用 torch.hub 下载 torchvision 权重；torch.hub 用原子重命名，并发安全。
-    # 若担心重复下载，先用单卡跑一次把缓存填好即可。
-    model = build_centernet_model(
-        backbone   = args.backbone,
-        pretrained = args.pretrained,
-        down_ratio = args.down_ratio,
-        head_ch    = args.head_ch,
-    ).to(device)
-    if world_size > 1:
-        model = DDP(model, device_ids=[local_rank] if device.type == "cuda" else None)
+    # 3. 构建模型、EMA、优化器与按步余弦调度器
+    model = build_centernet_model(backbone=args.backbone, pretrained=args.pretrained and not (args.init_weights or args.resume), down_ratio=args.down_ratio, head_ch=args.head_ch).to(device)
+    if args.channels_last and device.type == 'cuda': model = model.to(memory_format=torch.channels_last)
+    if args.init_weights:
+        state = torch.load(args.init_weights, map_location=device, weights_only=True)
+        if 'model_state_dict' in state: raise ValueError('--init-weights 仅接受纯模型权重，完整 checkpoint 请用 --resume')
+        bad = [key for key, value in state.items() if not torch.isfinite(value).all().item()]
+        if bad: raise ValueError(f'初始权重含非有限值：{bad[:8]}')
+        model.load_state_dict(state, strict=True)
+    if world_size > 1: model = DDP(model, device_ids=[local_rank] if device.type == 'cuda' else None)
+    ema = ForeachModelEMA(model, decay=args.ema_decay, tau=args.ema_tau)
 
-    # ModelEMA 的有效 decay 在前 ~tau 步内从 0 爬升到 ema_decay；tau 越小，影子权重跟原模型越紧
-    ema = ModelEMA(model, decay=args.ema_decay, tau=args.ema_tau)
-
-    # ---- 优化器 / 调度器 ----
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.lr, weight_decay=args.weight_decay
-    )
+    optimizer       = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     steps_per_epoch = len(train_loader)
-    warmup_steps    = args.warmup_epochs * steps_per_epoch
-    cosine_steps    = (args.epochs - args.warmup_epochs) * steps_per_epoch
-    scheduler = CosineLRScheduler(
-        optimizer,
-        t_initial      = cosine_steps,
-        lr_min         = args.lr_min,
-        warmup_t       = warmup_steps,
-        warmup_lr_init = args.warmup_lr,
-        t_in_epochs    = False,
-        warmup_prefix  = True,
-    )
-    amp_enabled = args.amp and device.type == "cuda"
-    scaler      = GradScaler("cuda", enabled=amp_enabled)
+    scheduler       = CosineLRScheduler(optimizer, t_initial=(args.epochs - args.start_epoch - args.warmup_epochs) * steps_per_epoch, lr_min=args.lr_min, warmup_t=args.warmup_epochs * steps_per_epoch, warmup_lr_init=args.warmup_lr, t_in_epochs=False, warmup_prefix=True)
+    amp_enabled     = args.amp and device.type == 'cuda'
+    if amp_enabled and args.amp_dtype == 'bfloat16' and not torch.cuda.is_bf16_supported(): raise ValueError('当前 GPU 不支持 BF16，请改用 --amp-dtype float16 或关闭 --amp')
+    scaler = GradScaler('cuda', enabled=amp_enabled and args.amp_dtype == 'float16')
 
-    # ---- 落盘训练配置（rank 0）：args + DDP/batch 派生信息，方便事后追溯 ----
     if rank == 0:
-        run_info = {
-            **vars(args),
-            "world_size": world_size,
-            "effective_batch_size": args.batch_size * world_size,
-            "steps_per_epoch": steps_per_epoch,
-            "total_steps": steps_per_epoch * args.epochs,
-        }
-        with open(os.path.join(log_dir, "args.json"), "w", encoding="utf-8") as f:
+        run_info = {**vars(args), 'world_size': world_size, 'effective_batch_size': args.batch_size * world_size, 'steps_per_epoch': steps_per_epoch, 'total_steps': steps_per_epoch * (args.epochs - args.start_epoch)}
+        with open(os.path.join(log_dir, 'args.json'), 'w', encoding='utf-8') as f:
             json.dump(run_info, f, indent=4, ensure_ascii=False, default=str)
 
-    # ---- 续训 ----
-    start_epoch, global_step, best_score, logs = 0, 0, -float("inf"), []
+    # 4. 可选断点续训
+    start_epoch, global_step, best_score, logs = args.start_epoch, 0, -float('inf'), []
+    if args.init_weights and rank == 0:
+        print(f'Initialized model and EMA from {args.init_weights}; optimizer reset; training epochs {start_epoch + 1}..{args.epochs}; fresh schedule with {args.warmup_epochs} warmup epochs', flush=True)
     if args.resume:
-        start_epoch, global_step, best_score, logs = _resume_from(
-            args.resume,
-            model,
-            ema,
-            optimizer,
-            scheduler,
-            scaler,
-            device,
-            steps_per_epoch,
-        )
+        ckpt   = torch.load(args.resume, map_location=device)
+        full   = 'model_state_dict' in ckpt
+        states = {'model': ckpt['model_state_dict'], 'ema': ckpt.get('ema_state_dict', {}), 'optimizer': {f'{p}.{n}': v for p, s in ckpt['optimizer_state_dict']['state'].items() for n, v in s.items()}} if full else {'model': ckpt}
+        for name, state in states.items():
+            bad = [key for key, value in state.items() if torch.is_tensor(value) and not torch.isfinite(value).all().item()]
+            if bad: raise ValueError(f'checkpoint {name} 含非有限张量：{bad[:8]}')
+        if scaler.is_enabled() and 'scaler_state_dict' in ckpt:
+            scale = ckpt['scaler_state_dict'].get('scale', 1.0)
+            if not np.isfinite(scale) or scale <= 0: raise ValueError(f'checkpoint AMP scale 无效：{scale}')
+        unwrap(model).load_state_dict(ckpt['model_state_dict'] if full else ckpt, strict=True)
+        if full:
+            optimizer.load_state_dict(ckpt['optimizer_state_dict'])
+            scheduler.load_state_dict(ckpt['scheduler_state_dict'])
+            scaler.load_state_dict(ckpt['scaler_state_dict'])
+            start_epoch = int(ckpt.get('epoch', 0))
+            global_step = int(ckpt.get('global_step', start_epoch * steps_per_epoch))
+            best_score  = float(ckpt.get('best_score', -float('inf')))
+            logs        = ckpt.get('logs', [])
+            if 'ema_state_dict' in ckpt:
+                ema.ema.load_state_dict(ckpt['ema_state_dict'])
+                ema.updates = int(ckpt.get('ema_updates', 0))
 
+    # 5. 逐轮训练、验证与保存
     close_mosaic_epoch = args.epochs - args.close_mosaic_epochs
-
-    # ---- SWA：rank 0 维护最近 N 个 EMA state_dict 的 CPU 副本，结束后求均值 ----
-    swa_window = (
-        deque(maxlen=args.swa_last_n) if rank == 0 and args.swa_last_n > 0 else None
-    )
-
-    # ---- 训练循环 ----
+    swa_window         = deque(maxlen=args.swa_last_n) if rank == 0 and args.swa_last_n > 0 else None
+    metric_keys        = ('score', 'f1', 'f1_conf', 'precision', 'recall', 'center_quality', 'mean_center_dist', 'p50_center_dist', 'p90_center_dist', 'p95_center_dist')
     for epoch in range(start_epoch, args.epochs):
-        if train_sampler is not None:
-            train_sampler.set_epoch(epoch)
-
-        # 训练收尾：最后若干个 epoch 关掉 mosaic 拼图，让模型对真实单图分布做最后的对齐
+        if train_sampler is not None: train_sampler.set_epoch(epoch)
         if epoch == close_mosaic_epoch and train_data.mosaic_prob > 0:
             train_data.mosaic_prob = 0.0
-            if rank == 0:
-                print(f"Mosaic disabled for last {args.close_mosaic_epochs} epochs")
+            train_loader           = DataLoader(train_data, batch_size=args.batch_size, shuffle=train_sampler is None, sampler=train_sampler, drop_last=True, **loader_kw)
+            if rank == 0: print(f'Mosaic disabled for last {args.close_mosaic_epochs} epochs')
+        if rank == 0: print(f"\n{'=' * 80}\n  Epoch {epoch + 1}/{args.epochs}  |  LR {optimizer.param_groups[0]['lr']:.6e}\n{'=' * 80}")
 
-        if rank == 0:
-            print(f"\n{'=' * 80}")
-            print(
-                f"  Epoch {epoch + 1}/{args.epochs}  |  LR {optimizer.param_groups[0]['lr']:.6e}"
-            )
-            print(f"{'=' * 80}")
-
-        train_sums, global_step = run_epoch(
-            model,
-            train_loader,
-            optimizer,
-            device,
-            scaler,
-            amp_enabled,
-            True,
-            rank,
-            args,
-            scheduler   = scheduler,
-            global_step = global_step,
-            ema         = ema,
-        )
-        val_sums, global_step = run_epoch(
-            model,
-            val_loader,
-            optimizer,
-            device,
-            scaler,
-            amp_enabled,
-            False,
-            rank,
-            args,
-            scheduler   = None,
-            global_step = global_step,
-        )
-
-        train_avg = _reduce_and_avg(train_sums, world_size)
-        val_avg   = _reduce_and_avg(val_sums, world_size)
-
+        # 5.1 训练与分片验证
+        train_sums, global_step       = train_one_epoch(model, train_loader, optimizer, device, scaler, amp_enabled, rank, args, scheduler, global_step, ema)
+        train_avg                     = average_losses(all_reduce_sum(train_sums, device, world_size))
+        val_avg, metrics, metrics_raw = validate(model, ema.ema, val_loader, device, amp_enabled, rank, world_size, args, global_step)
         if rank != 0:
             sync_barrier(local_rank)
             continue
 
-        # ---- 评估 + 日志（只在 rank 0）----
-        print(f"\n  {'─' * 76}")
-        print(
-            f"  Train Loss: {train_avg['loss']:.6f}  │  hm={train_avg['hm']:.4f}  off={train_avg['offset']:.4f}"
-        )
-        print(
-            f"  Valid Loss: {val_avg['loss']:.6f}  │  hm={val_avg['hm']:.4f}  off={val_avg['offset']:.4f}"
-        )
+        print(f"\n  {'-' * 76}")
+        print(f"  Train Loss: {train_avg['loss']:.6f}  |  hm={train_avg['hm']:.4f}  off={train_avg['offset']:.4f}")
+        print(f"  Valid Loss: {val_avg['loss']:.6f}  |  hm={val_avg['hm']:.4f}  off={val_avg['offset']:.4f}")
+        print(f"  {'-' * 76}")
+        for tag, m in (('EMA', metrics), ('RAW', metrics_raw)):
+            print(f"  [{tag}] score={m['score']:.4f}  |  F1={m['f1']:.4f} @ conf={m['f1_conf']:.3f}  |  P={m['precision']:.4f}  R={m['recall']:.4f}  |  p90_dist={m['p90_center_dist']:.3f}px  CQ={m['center_quality']:.4f}  (thr={m['dist_thr']:g})")
 
-        eval_kw = dict(
-            conf_thr   = args.eval_conf,
-            topk       = args.topk,
-            down_ratio = args.down_ratio,
-            dist_thr   = args.dist_thr,
-        )
-        metrics        = evaluate_metrics(ema.ema, val_eval_loader, device, **eval_kw)
-        raw_model_eval = _unwrap(model)
-        raw_model_eval.eval()
-        metrics_raw = evaluate_metrics(
-            raw_model_eval, val_eval_loader, device, **eval_kw
-        )
-
-        # EMA 通常更稳；按 EMA 的 score 挑 best，raw 仅打印做对照
-        print(f"  {'─' * 76}")
-        for tag, m in (("EMA", metrics), ("RAW", metrics_raw)):
-            print(
-                f"  [{tag}] score={m['score']:.4f}  │  "
-                f"F1={m['f1']:.4f} @ conf={m['f1_conf']:.3f}  │  "
-                f"P={m['precision']:.4f}  R={m['recall']:.4f}  │  "
-                f"p90_dist={m['p90_center_dist']:.3f}px  CQ={m['center_quality']:.4f}  "
-                f"(thr={m['dist_thr']:g})"
-            )
-
-        # logs.json 同时保留 EMA / RAW 两套指标
-        metric_keys = (
-            "score",
-            "f1",
-            "f1_conf",
-            "precision",
-            "recall",
-            "center_quality",
-            "mean_center_dist",
-            "p50_center_dist",
-            "p90_center_dist",
-            "p95_center_dist",
-        )
-        logs.append(
-            {
-                "epoch": epoch + 1,
-                "lr": optimizer.param_groups[0]["lr"],
-                **{f"{k}_train": train_avg[k] for k in ("loss", "hm", "offset")},
-                **{f"{k}_val": val_avg[k] for k in ("loss", "hm", "offset")},
-                **{k: metrics[k] for k in metric_keys},
-                **{f"{k}_raw": metrics_raw[k] for k in metric_keys},
-                "dist_thr": metrics["dist_thr"],
-            }
-        )
-        with open(
-            os.path.join(log_dir, "logs_centernet.json"), "w", encoding="utf-8"
-        ) as f:
+        # 5.2 记录日志并保存权重与断点
+        row = {'epoch': epoch + 1, 'lr': optimizer.param_groups[0]['lr'], 'dist_thr': metrics['dist_thr']}
+        row.update({f'{k}_train': train_avg[k] for k in ('loss', 'hm', 'offset')})
+        row.update({f'{k}_val': val_avg[k] for k in ('loss', 'hm', 'offset')})
+        row.update({k: metrics[k] for k in metric_keys})
+        row.update({f'{k}_raw': metrics_raw[k] for k in metric_keys})
+        logs.append(row)
+        with open(os.path.join(log_dir, 'logs_centernet.json'), 'w', encoding='utf-8') as f:
             json.dump(logs, f, indent=4)
 
-        # ---- 保存 ----
-        epoch_name = f"Epoch{epoch + 1:03d}_TLoss{train_avg['loss']:.4f}_VLoss{val_avg['loss']:.4f}.pth"
-        torch.save(_unwrap(model).state_dict(), os.path.join(log_dir, epoch_name))
-        torch.save(
-            ema.ema.state_dict(),
-            os.path.join(log_dir, epoch_name.replace(".pth", "_ema.pth")),
-        )
-
-        # 用 EMA 的 score 挑 best：
-        # score = 0.50*recall + 0.20*precision + 0.30*max(0, 1 - p90_center_dist / dist_thr)
-        if metrics["score"] > best_score:
-            best_score = metrics["score"]
-            print(
-                f"  ★ New best (EMA score={best_score:.4f}), saving best_model.pth / best_model_ema.pth"
-            )
-            torch.save(
-                _unwrap(model).state_dict(), os.path.join(log_dir, "best_model.pth")
-            )
-            torch.save(
-                ema.ema.state_dict(), os.path.join(log_dir, "best_model_ema.pth")
-            )
-
-        _save_checkpoint(
-            os.path.join(log_dir, "last_checkpoint.pth"),
-            model,
-            ema,
-            optimizer,
-            scheduler,
-            scaler,
-            epoch,
-            global_step,
-            best_score,
-            logs,
-        )
-
-        # SWA：记录该 epoch 的 EMA 权重（CPU 副本），最后 N 个用于平均
-        if swa_window is not None:
-            swa_window.append(
-                {k: v.detach().clone().cpu() for k, v in ema.ema.state_dict().items()}
-            )
-
+        epoch_name             = f"Epoch{epoch + 1:03d}_TLoss{train_avg['loss']:.4f}_VLoss{val_avg['loss']:.4f}.pth"
+        model_state, ema_state = plain_state(unwrap(model)), plain_state(ema.ema)
+        torch.save(model_state, os.path.join(log_dir, epoch_name))
+        torch.save(ema_state, os.path.join(log_dir, epoch_name.replace('.pth', '_ema.pth')))
+        if metrics['score'] > best_score:
+            best_score = metrics['score']
+            print(f'  * New best (EMA score={best_score:.4f}), saving best_model.pth / best_model_ema.pth')
+            torch.save(model_state, os.path.join(log_dir, 'best_model.pth'))
+            torch.save(ema_state, os.path.join(log_dir, 'best_model_ema.pth'))
+        torch.save({
+            'epoch'                : epoch + 1,
+            'global_step'          : global_step,
+            'best_score'           : best_score,
+            'model_state_dict'     : model_state,
+            'ema_state_dict'       : ema_state,
+            'ema_updates'          : ema.updates,
+            'optimizer_state_dict' : optimizer.state_dict(),
+            'scheduler_state_dict' : scheduler.state_dict(),
+            'scaler_state_dict'    : scaler.state_dict(),
+            'logs'                 : logs,
+        }, os.path.join(log_dir, 'last_checkpoint.pth'))
+        if swa_window is not None: swa_window.append({k: v.detach().clone().cpu() for k, v in ema_state.items()})
         sync_barrier(local_rank)
 
-    # ---- 训练结束后：把最后 N 个 EMA state_dict 平均，保存 swa_model_ema.pth ----
-    if rank == 0 and swa_window is not None and len(swa_window) > 0:
-        # BN running_mean / running_var 是激活分布的统计，每个 snapshot 都是基于自身那一刻
-        # 权重统计出来的；权重一旦平均，分布漂移，再做线性平均的 stats 与平均后的权重不匹配。
-        # PyTorch 官方 SWA (torch.optim.swa_utils.update_bn) 的做法是平均后用训练集重新刷一遍 BN，
-        # 这里取一个更轻量但仍稳定的近似：BN buffer 全部从最后一个 snapshot 取。
+    # 6. SWA 权重平均：浮点权重取末 swa_last_n 轮均值，BN 统计量与整数 buffer 取最后一轮
+    if swa_window:
         swa_state = {}
-        last_sd   = swa_window[-1]
-        for k in swa_window[0].keys():
-            tensors = [sd[k] for sd in swa_window]
-            is_bn_buffer = (
-                k.endswith(".running_mean")
-                or k.endswith(".running_var")
-                or k.endswith(".num_batches_tracked")
-            )
-            if is_bn_buffer or not tensors[0].is_floating_point():
-                # BN stats / 整数 buffer：取最后一个 snapshot
-                swa_state[k] = last_sd[k]
-            else:
-                stacked      = torch.stack([t.float() for t in tensors])
-                swa_state[k] = stacked.mean(dim=0).to(tensors[0].dtype)
-        torch.save(swa_state, os.path.join(log_dir, "swa_model_ema.pth"))
-        print(
-            f"SWA: averaged last {len(swa_window)} EMA snapshots (weights mean, "
-            f"BN stats from last) -> swa_model_ema.pth"
-        )
+        for k in swa_window[0]:
+            tensors      = [sd[k] for sd in swa_window]
+            swa_state[k] = swa_window[-1][k] if k.endswith(('.running_mean', '.running_var', '.num_batches_tracked')) or not tensors[0].is_floating_point() else torch.stack([t.float() for t in tensors]).mean(dim=0).to(tensors[0].dtype)
+        torch.save(swa_state, os.path.join(log_dir, 'swa_model_ema.pth'))
+        print(f'SWA: averaged last {len(swa_window)} EMA snapshots (weights mean, BN stats from last) -> swa_model_ema.pth')
 
-    if dist.is_initialized():
+    if dist.is_initialized(): dist.destroy_process_group()
+
+
+if __name__ == '__main__':
+
+    if '--launch-distributed' in sys.argv: launch_distributed()
+
+    if '--probe-distributed' in sys.argv:
+        local_rank = int(os.environ['LOCAL_RANK'])
+        if not torch.cuda.is_available(): raise SystemExit('多卡通信预检需要 CUDA')
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend='nccl', device_id=torch.device('cuda', local_rank), timeout=timedelta(minutes=2))
+        value = torch.ones(1, device=torch.device('cuda', local_rank))
+        dist.all_reduce(value)
+        if value.item() != dist.get_world_size(): raise RuntimeError('通信预检结果不符')
         dist.destroy_process_group()
+        raise SystemExit(0)
 
-
-# ---------------------------------------------------------------------------
-# 6. CLI
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-
-    # paths
-    parser.add_argument("--data-path", type=str, default=os.path.join(BASE_DIR, "Data"))
-    parser.add_argument("--log-dir", type=str, default="")
-    parser.add_argument("--resume", type=str, default="")
-
-    # hardware
-    parser.add_argument("--device", type=str, default="")
-    parser.add_argument("--num-workers", type=int, default=8)
-    parser.add_argument(
-        "--amp",
-        action = "store_true",
-        help   = "启用混合精度训练（仅 CUDA 生效；不加该参数则全精度）",
-    )
-
-    # data
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--imgsz", type=int, default=512)
-    parser.add_argument("--down-ratio", type=int, default=4)
-    parser.add_argument("--max-objs", type=int, default=128)
-    parser.add_argument(
-        "--center-radius",
-        type    = int,
-        default = 3,
-        help    = "heatmap 高斯核的*最小*半径；实际半径按目标尺寸自适应（gaussian_radius）。"
-        "调大可拓宽中心监督的有效区域，对压住推理 p90 偏差长尾通常有效",
-    )
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--train-ratio", type=float, default=0.8)
-
-    # model
-    parser.add_argument(
-        "--backbone",
-        type    = str,
-        default = "resnet18",
-        choices = ["resnet18", "convnext_tiny", "convnext_small"],
-    )
-    parser.add_argument(
-        "--pretrained",
-        action  = argparse.BooleanOptionalAction,
-        default = True,
-        help    = "加载 ImageNet 预训练 backbone（默认开；--no-pretrained 关闭）",
-    )
-    parser.add_argument("--head-ch", type=int, default=128)
-
-    # training
-    parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--lr", type=float, default=5e-4)
-    parser.add_argument("--weight-decay", type=float, default=2e-3)
-    parser.add_argument("--lr-min", type=float, default=1e-6)
-    parser.add_argument("--warmup-epochs", type=int, default=5)
-    parser.add_argument("--warmup-lr", type=float, default=1e-5)
-    parser.add_argument("--ema-decay", type=float, default=0.999)
-    parser.add_argument(
-        "--ema-tau",
-        type    = int,
-        default = 1000,
-        help    = "EMA decay 的爬升步数；越小影子权重跟得越快",
-    )
-    parser.add_argument("--close-mosaic-epochs", type=int, default=10)
-    parser.add_argument(
-        "--swa-last-n",
-        type    = int,
-        default = 10,
-        help    = "训练结束时把最后 N 个 epoch 的 EMA 权重平均，"
-        "保存为 swa_model_ema.pth；<=0 关闭",
-    )
-    parser.add_argument("--hm-weight", type=float, default=1.0)
-    parser.add_argument("--hm-pos-weight", type=float, default=1.0)
-    parser.add_argument("--hm-neg-weight", type=float, default=1.0)
-    parser.add_argument("--offset-weight", type=float, default=1.0)
-
-    # eval (best checkpoint 用 EMA 的召回优先 score 挑)
-    parser.add_argument(
-        "--eval-conf",
-        type    = float,
-        default = 0.01,
-        help    = "评估时的置信度过滤阈值（用低阈值得到完整 PR 曲线）",
-    )
-    parser.add_argument("--topk", type=int, default=100, help="每图保留的最大候选数")
-    parser.add_argument(
-        "--dist-thr",
-        type    = float,
-        default = 8.0,
-        help    = "中心距离匹配阈值（像素）；同时用作 p90_center_dist 的归一化分母",
-    )
-
-    main(parser.parse_args())
+    parser = argparse.ArgumentParser(description='单卡或 DDP 训练 DRAFTS CenterNet 中心点检测器')
+    parser.add_argument('--data-path', type=str, default=os.path.join(BASE_DIR, 'Data'))
+    parser.add_argument('--log-dir', type=str, default='')
+    checkpoint_args = parser.add_mutually_exclusive_group()
+    checkpoint_args.add_argument('--resume', type=str, default='')
+    checkpoint_args.add_argument('--init-weights', type=str, default='', help='用纯权重初始化模型和 EMA，重置优化器与调度')
+    parser.add_argument('--start-epoch', type=int, default=0, help='初始权重已完成轮数')
+    parser.add_argument('--work-dir', type=str, default=os.path.join(BASE_DIR, 'work', 'runtime'))
+    parser.add_argument('--device', type=str, default='')
+    parser.add_argument('--num-workers', type=int, default=8)
+    parser.add_argument('--amp', action='store_true', help='CUDA 下启用混合精度')
+    parser.add_argument('--amp-dtype', choices=['bfloat16', 'float16'], default='bfloat16')
+    parser.add_argument('--channels-last', action=argparse.BooleanOptionalAction, default=True, help='CUDA 上启用 channels_last 布局')
+    parser.add_argument('--batch-size', type=int, default=32)
+    parser.add_argument('--imgsz', type=int, default=512)
+    parser.add_argument('--down-ratio', type=int, default=4)
+    parser.add_argument('--max-objs', type=int, default=128)
+    parser.add_argument('--center-radius', type=int, default=3, help='heatmap 圆形高斯最小半径（heatmap 像素）')
+    parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--train-ratio', type=float, default=0.8)
+    parser.add_argument('--dataset-weights', type=str, default='', help='按文件名子串指定配比，逗号分隔 name=weight')
+    parser.add_argument('--epoch-samples', type=int, default=0, help='单轮训练集总抽样数；0 表示按最大整遍覆盖自动推导或用默认过采样')
+    parser.add_argument('--backbone', type=str, default='resnet18', choices=['resnet18', 'convnext_tiny', 'convnext_small'])
+    parser.add_argument('--pretrained', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--head-ch', type=int, default=128)
+    parser.add_argument('--epochs', type=int, default=50)
+    parser.add_argument('--lr', type=float, default=5e-4)
+    parser.add_argument('--weight-decay', type=float, default=2e-3)
+    parser.add_argument('--lr-min', type=float, default=1e-6)
+    parser.add_argument('--warmup-epochs', type=int, default=5)
+    parser.add_argument('--warmup-lr', type=float, default=1e-5)
+    parser.add_argument('--ema-decay', type=float, default=0.999)
+    parser.add_argument('--ema-tau', type=int, default=1000)
+    parser.add_argument('--close-mosaic-epochs', type=int, default=10)
+    parser.add_argument('--swa-last-n', type=int, default=10, help='训练末尾平均最后 N 个 EMA 快照；<=0 关闭')
+    parser.add_argument('--hm-weight', type=float, default=1.0)
+    parser.add_argument('--hm-pos-weight', type=float, default=1.0)
+    parser.add_argument('--hm-neg-weight', type=float, default=1.0)
+    parser.add_argument('--offset-weight', type=float, default=1.0)
+    parser.add_argument('--eval-conf', type=float, default=0.01)
+    parser.add_argument('--topk', type=int, default=100)
+    parser.add_argument('--dist-thr', type=float, default=8.0, help='中心匹配距离阈值（像素）')
+    train(parser.parse_args())
 
 # fmt: on

@@ -4,7 +4,6 @@ scipy
 scikit-image
 scikit-learn
 h5py
-astropy
 matplotlib
 seaborn
 ipython

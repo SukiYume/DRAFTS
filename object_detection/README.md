@@ -1,143 +1,105 @@
-# DRAFTS CenterNet 检测器训练
+<h1 align="center">DRAFTS · Object Detection (CenterNet)</h1>
 
-本目录训练 DRAFTS 搜索链路的第一阶段模型：从 512 × 512 time–DM 图中定位暂现源
-候选中心，并将中心坐标转换为候选 TOA 与 DM。当前默认部署模型使用
-CenterNet + ConvNeXt-Tiny。
+<p align="center">
+  <strong>512×512 time–DM 图像 CenterNet 中心点检测器训练、评估与抽查可视化</strong><br>
+  支持 ResNet18 / ConvNeXt-Tiny / ConvNeXt-Small、多卡 DDP 通信预检、BF16 AMP、Foreach EMA 与 SWA。
+</p>
 
-目录包含完整的数据读取、CenterNet 模型、训练、验证和推理代码，可以单独复制运行。
+<p align="center">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
+  <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-DDP%20%2B%20BF16-ee4c2c">
+  <a href="https://huggingface.co/TorchLight/DRAFTS"><img alt="Models" src="https://img.shields.io/badge/HuggingFace-Models-ffb000"></a>
+  <a href="../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
+</p>
 
-## 环境
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#workflow">Workflow</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#configuration">Configuration</a>
+</p>
 
-需要 Python、PyTorch 和本目录列出的依赖：
+---
+
+## Overview
+
+本目录实现 DRAFTS 搜索链路第一阶段的 CenterNet 中心点检测器，从 512×512 time–DM 图像中预测候选中心（对应 TOA 与 DM），可独立复制运行。默认部署 backbone 为 `convnext_tiny`。检测头只输出 stride-4 的中心 heatmap 与亚像素 offset，验证阶段按召回优先综合分数 `0.50 * recall + 0.20 * precision + 0.30 * center_quality` 挑选最优 EMA 权重。
+
+| 文件 | 职责 |
+| --- | --- |
+| `centernet_data.py` | 扫描 H5 训练集、按 `(h5_path, original_slice)` 分组切分、多数据源配比与过采样、2×2/1×2/2×1 mosaic 及关键点增强 |
+| `centernet_model.py` | CenterNet 多尺度融合结构与 FP32 focal/offset 损失；与 `search_pipeline/centernet_model.py`、`injection_benchmark/search_runtime/centernet_model.py` 逐字同步 |
+| `centernet_eval.py` | 3×3 峰值解码、贪心中心距离匹配与召回优先指标汇总；与 `search_pipeline/centernet_eval.py`、`injection_benchmark/search_runtime/centernet_eval.py` 逐字同步 |
+| `centernet_train.py` | 单卡或 DDP 训练入口，内置 NCCL 预检、分片验证、Foreach EMA、断点续训与 SWA 平均 |
+| `centernet_infer.py` | 复现验证集划分并可视化真值与预测中心 |
+| `train.sh` | 封装常用 backbone 别名与自适应有效 batch size 的单卡或多卡训练脚本 |
+
+## Workflow
+
+```mermaid
+flowchart LR
+    A["CenterNet H5 Datasets"] --> B["centernet_data.py<br/>Grouped Split + Oversample"]
+    B --> C["centernet_train.py / train.sh<br/>DDP + BF16 + EMA + SWA"]
+    C --> D["best_model_ema.pth / swa_model_ema.pth"]
+    A --> E["centernet_infer.py<br/>Visual Inspection"]
+    D --> E
+```
+
+## Installation
+
+在当前目录安装 Python 依赖（PyTorch 需先匹配节点 CUDA 版本安装）：
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-训练 H5 通过 `--data-path` 指定，默认读取本目录的 `Data/`。
+## Quick start
 
-## 目录职责
+### 1. H5 数据契约
 
-| 文件 | 作用 |
-|---|---|
-| `centernet_data.py` | 扫描训练 H5，构造中心点监督、过采样和 mosaic/几何增强。 |
-| `centernet_model.py` | CenterNet、backbone、heatmap 与 offset loss。 |
-| `centernet_eval.py` | 解码中心点并计算 precision、recall、F1 和定位误差。 |
-| `centernet_train.py` | 单卡/DDP 训练入口，支持 AMP、EMA、resume 和 SWA。 |
-| `centernet_infer.py` | 对 validation 样本推理并绘制真值/预测中心。 |
-| `train.sh` | 统一多卡启动参数和模型别名。 |
+加载器扫描 `--data-path` 下全部 `.h5` 文件，每个文件需包含 `images`（`(N, 512, 512)`）、`annotations`（`(M, 5)`，列为 `[image_index, left, top, width, height]`）和 `original_slice`（`(N,)`，物理 scene 分组键）。图像支持 float16 和 float32，读入后统一为 float32。负样本占位行 `[i, -1, -1, -1, -1]` 会被过滤。其他字段不参与训练。按文件路径和场景编号分组后，整组进入训练集或验证集。
 
-## 数据格式
+### 2. 训练模型
 
-`centernet_data.py` 会扫描 `--data-path` 下所有 `.h5`。每个文件至少包含：
-
-```text
-images:      (N, 512, 512)
-annotations: (M, 5)
-original_slice: (N,)
-```
-
-`annotations` 每行格式为：
-
-```text
-image_index, left, top, width, height
-```
-
-CenterNet 输出中心 heatmap 与亚像素 offset；边框宽高用于生成中心监督和高斯半径。
-`original_slice` 是生成阶段写入的原始 scene/slice 标识。加载器按
-`(H5 绝对路径, original_slice)` 分组，再把完整组分到 train 或 validation，使同一
-scene 的 mosaic/crop 帧位于同一集合。训练集按目标数量和小目标存在情况过采样，
-validation 保持原始分布；数据集需要提供 `original_slice`。
-
-训练 H5 可以由任何符合上述字段约定的生成程序提供。
-
-## 训练
-
-推荐通过 `train.sh` 启动：
+单卡直接训练，多卡先做 NCCL 通信预检，失败时关闭 P2P 和 IB 重试。模型可选 `centernet-resnet18`、`centernet-conv-tiny` 与 `centernet-conv-small`。
 
 ```bash
-cd object_detection
-DATA_PATH=/path/to/centernet_h5 \
-BATCH_SIZE=24 \
-EPOCHS=50 \
-./train.sh "0,1,2,3,4,5,6,7" centernet-conv-tiny
+bash train.sh "0" centernet-conv-tiny
+DATA_PATH=/path/to/centernet_h5 BATCH_SIZE=24 EPOCHS=50 ./train.sh "0,1,2,3,4,5,6,7" centernet-conv-tiny
 ```
 
-可选别名：
-
-```text
-centernet-resnet18
-centernet-conv-tiny
-centernet-conv-small
-```
-
-底层 Python 入口：
+以下命令直接调用 Python 入口。
 
 ```bash
-python centernet_train.py \
-  --data-path /path/to/centernet_h5 \
-  --backbone convnext_tiny \
-  --batch-size 24 \
-  --epochs 50 \
-  --log-dir /path/to/training_runs/centernet-conv-tiny
+python centernet_train.py --data-path /path/to/centernet_h5 --backbone convnext_tiny --batch-size 24 --epochs 50 --amp --log-dir /path/to/runs/centernet-conv-tiny
 ```
 
-主要产物包括：
+训练产物保存在 `--log-dir` 下，包含 `best_model_ema.pth`、`best_model.pth`、`swa_model_ema.pth`、`last_checkpoint.pth`、`logs_centernet.json` 与 `args.json`。部署到 `search_pipeline/models/` 时通常复制选定的 EMA 权重为 `object_best_model_centernet_conv_tiny_ema_v10.pth`。
 
-```text
-best_model_ema.pth
-best_model.pth
-last_checkpoint.pth
-swa_model_ema.pth
-logs_centernet.json
-args.json
-```
-
-`best_model_ema.pth` 是常用部署候选。最终选择仍应结合独立 validation、真实观测搜索
-和注入实验的召回率、误报率及 TOA/DM 定位误差。
-
-## 推理抽查
-
-先下载当前默认检测器：
+### 3. 验证集抽查
 
 ```bash
-curl -fL \
-  -o /path/to/models/object_best_model_centernet_conv_tiny_ema_v10.pth \
-  https://huggingface.co/TorchLight/DRAFTS/resolve/main/object_best_model_centernet_conv_tiny_ema_v10.pth
+python centernet_infer.py --weights /path/to/object_best_model_centernet_conv_tiny_ema_v10.pth --data-path /path/to/centernet_h5 --backbone convnext_tiny --conf 0.3 --start 0 --end 30
 ```
 
-然后抽查 validation 图：
+## Configuration
 
-```bash
-python centernet_infer.py \
-  --weights /path/to/models/object_best_model_centernet_conv_tiny_ema_v10.pth \
-  --data-path /path/to/centernet_h5 \
-  --backbone convnext_tiny \
-  --conf 0.3 \
-  --start 0 \
-  --end 30
-```
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--backbone` | `resnet18` | 特征骨干：`resnet18` / `convnext_tiny` / `convnext_small` |
+| `--batch-size` | `32` | 单卡 batch size；`train.sh` 未传 `BATCH_SIZE` 时自动按总 batch 128 计算且不超过 32 |
+| `--amp` / `--amp-dtype` | `False` / `bfloat16` | 开启 CUDA 混合精度；ConvNeXt 推荐 `bfloat16`，`float16` 自动启用 `GradScaler` |
+| `--channels-last` | `True` | CUDA 训练使用 NHWC 内存布局，保存权重自动转回连续布局 |
+| `--epochs` / `--close-mosaic-epochs` | `50` / `10` | 总轮数及末尾关闭 mosaic 的轮数 |
+| `--dataset-weights` | `''` | 按文件名子串顺序匹配，忽略大小写，例如 `dataset.h5=2,crafts=3,sim=1`。每个文件必须匹配，首个匹配生效。留空采用框数过采样 |
+| `--epoch-samples` | `0` | 单轮训练集总样本数；`0` 表示按各分组整遍覆盖自动推导或使用默认框数过采样 |
+| `--lr` / `--weight-decay` | `5e-4` / `2e-3` | AdamW 峰值学习率与权重衰减 |
+| `--swa-last-n` | `10` | 训练结束时平均最后 N 个 EMA 快照生成 `swa_model_ema.pth`（`<=0` 关闭） |
+| `--dist-thr` | `8.0` | 验证匹配中心欧氏距离阈值及 `center_quality` 归一化分母（像素） |
+| `--resume` / `--init-weights` | `''` / `''` | 互斥：`--resume` 恢复完整训练断点，`--init-weights` 仅加载纯权重并配合 `--start-epoch` 重置调度 |
+| `--work-dir` | `./work/runtime` | 进程临时目录，供 NFS 环境下隔离 worker socket 清理 |
 
-权重和 `--backbone` 必须一致。推理图用于检查中心偏移、漏检和重复候选，完整
-validation 提供汇总指标。评估时，每个预测与容差内尚未使用且距离最近的真值匹配。
+---
 
-## 部署到搜索 runtime
-
-训练完成后，把选定权重复制到目标搜索 runtime 的 `models/`：
-
-```text
-models/object_best_model_centernet_conv_tiny_ema_v10.pth
-```
-
-保持文件名不变，或在入口中显式传入 `--detector-ckpt`，并使用
-`--detector-type centernet_conv_tiny`。
-
-## 常见问题
-
-| 现象 | 检查项 |
-|---|---|
-| 找不到训练样本 | 确认数据目录中存在含 `images`、`annotations` 与 `original_slice` 的 H5。 |
-| checkpoint 形状不匹配 | 检查 `resnet18`、`convnext_tiny`、`convnext_small` 是否一致。 |
-| validation 候选过多 | 同时检查 `--conf`、`--topk` 和训练数据中的空背景比例。 |
-| 显存不足 | 减小 batch size；`train.sh` 也支持用 `BATCH_SIZE` 覆盖。 |
-| resume 失败 | `--resume` 需要包含 optimizer/scheduler 状态的完整 checkpoint。 |
+<p align="center"><sub>DRAFTS Object Detection · CenterNet candidate localization on 512×512 time–DM maps</sub></p>

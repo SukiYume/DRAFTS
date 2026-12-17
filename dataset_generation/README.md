@@ -1,169 +1,111 @@
-# DRAFTS CenterNet 训练 H5 生成
+<h1 align="center">DRAFTS · Dataset Generation</h1>
 
-本目录把真实 FAST 背景数据和模拟 FRB 注入结合起来，生成 CenterNet 训练 H5。当前主线是 multifitting 风格模拟信号、0-4096 DM 画布、512 x 512 time-DM 图像和最多 3 个目标框。目录包含注入模型、FAST 读取工具和专用 GPU 消色散模块，可以单独复制运行。
+<p align="center">
+  <strong>真实背景时频注入、流水线评估 FITS 导出与多尺度 time–DM 训练集生成</strong><br>
+  统一完成原始分辨率暂现源时频注入、8-bit / 2-bit 量化、搜索核一致的 RFI 预处理与多尺度 512×512 H5 构建。
+</p>
 
-## 环境
+<p align="center">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
+  <img alt="CuPy GPU" src="https://img.shields.io/badge/GPU-CuPy%20CUDA-76b900">
+  <a href="../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
+</p>
 
-先安装本目录的 Python 依赖：
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#workflow">Workflow</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#configuration">Configuration</a>
+</p>
+
+---
+
+## Overview
+
+本目录向 FAST 背景的原始采样注入脉冲。每个子脉冲有独立的到达时间和脉宽，频谱包络可叠加闪烁。注入器按白化模板的 L2 范数定标，对两路偏振分别量化，再合成总强度。`signal_injection.py` 和 `generate_injections.py` 与注入基准中的同名文件逐字同步。
+
+## Workflow
+
+```mermaid
+flowchart LR
+    A["连续 M01 背景"] --> B["多尺度场景与注入"]
+    B --> C["通道掩码与可选零 DM 掩码"]
+    C --> D["窗口和消色散与正框标注"]
+    D --> E["分片合并为 H5 和 JSON"]
+    A --> F["独立的全长 FITS 注入与真值清单"]
+```
+
+`d-center-binary-core.py` 从搜索核逐字复制观测参数读取、双尺度有界方差掩码、子带同步检验与窗口和消色散。注入、背景与单爆发图采用同一组掩码，净响应取单爆发图减去背景图。每张图取 1024 个 DM trial，两行平均为一个 DM 像素，再按 1% 和 99.5% 分位归一化。
+
+## Installation
+
+安装基础依赖，并按运行节点的 CUDA 版本安装匹配的 CuPy（例如 `cupy-cuda12x`）：
 
 ```bash
 python -m pip install -r requirements.txt
+python -m pip install cupy-cuda12x
 ```
 
-CuPy 需要与运行节点的 CUDA 版本匹配，例如 CUDA 12 环境使用 `cupy-cuda12x`。背景 FITS 通过 `--rawdata-dir` 或 `RAW_DIR` 指定，生成结果可以交给任意兼容当前 H5 数据格式的 CenterNet 训练程序。
+## Quick start
 
-## 文件职责
+准备连续编号的 `*-M01_????.fits`，频率升序、8 位 AA/BB，通道数为 512 的整数倍。每次观测首尾各跳过 10 个文件，默认至少还需 8 个文件。GPU 显存需容纳完整场景的总强度、窗口和与时移表。多卡时每张卡独立读取背景段。
 
-| 路径 | 用途 |
-| --- | --- |
-| `generate_dataset.py` | 主生成器。读取背景 FITS，注入模拟 FRB，做消色散和裁切，写 H5、配置、metadata 和逐图 bounding-box 标注。 |
-| `run_generation.sh` | 批量入口。默认生成 50,000 个 unique signals，每个信号 4 个 crop，合并成约 200,000 张训练图。 |
-| `merge_shards.py` | 合并 shard H5，并同步生成合并后的 annotation/config/metadata/inspect 文件。 |
-| `inspect_dataset.py` | 快速检查 H5 内容，输出 JSON 摘要和 contact sheet。 |
-| `simulation_utils.py` | FRB 动态谱基本函数和 FAST 背景处理工具。物理参数采样在 `generate_dataset.py` 中完成。 |
-| `dedispersion.py` | 生成器使用的 GPU 消色散和 detector 图归一化。 |
-| `rawdata/` | 背景 FITS 位置。大数据不随仓库保存，运行时用目录、软链接或 `RAW_DIR` 指定。 |
-| `shards_50000/` | 批量生成产物目录。属于可重算产物，不作为源码维护。 |
+```bash
+export BACKGROUND_ROOTS="/path/to/background_fits"
+bash generate.sh
+DATASET_NAME=trial COUNT=8 DELETE_SHARDS=0 bash generate.sh "0" output_trial
+python preview_multiscale.py --input output_trial/centernet_dataset_trial.h5 --count 8
+DATASET_NAME=multi bash generate.sh "0,1" /path/to/output
+```
 
-## 当前生成配置
+`generate.sh` 先运行 `multiscale_dataset.py --prepare`，再按卡号列表将分片轮流分给各个进程。全部成功后由 `finalize_multiscale.py` 直接复制压缩块。若进程失败，保留分片和清单。已有分片的目录可按下列命令继续，单进程会跳过完整分片。
 
-`run_generation.sh` 按 40 个 shard 生成数据，默认每轮并发 4 个 shard，使用 GPU 0-3。
-`SHARDS_PER_WAVE` 控制每轮并发数，轮内任务按 GPU 0-7 循环分配。
+```bash
+CUDA_VISIBLE_DEVICES=0 python multiscale_dataset.py --output output_trial --slot 0 --slots 1
+python finalize_multiscale.py --output output_trial --dataset-name recovered --delete-shards
+```
 
-关键默认值：
+全长 FITS 导出使用单独入口，输出 `simdata/demo_raw8`、`simdata/demo_packed2` 和各自的 `truth_manifest.jsonl`。
 
-| 参数 | 当前值 |
-| --- | --- |
-| unique signals | `50000` |
-| crops per signal | `4` |
-| signals per scene | `3` |
-| max objects per image | `3` |
-| background file range | `11..275` |
-| DM canvas | `0..4096` |
-| DM scale | `1.0` |
-| scene output width | shard 间轮换 `4096`、`8192`、`16384` |
-| min split effective S/N | `1.5` |
-| physical fallback min S/N | `3.0` |
+```bash
+python generate_injections.py --background-dir /path/to/rawdata --output-root simdata --run-label demo --count 64
+```
 
-## 信号模型
+## Configuration
 
-生成器先把模拟 FRB 注入真实 raw8 Stokes-I 背景，再用 DRAFTS 消色散核生成 0-4096 DM canvas，最后裁切和 area-resample 成 512 x 512 detector 图。
+脚本参数依次为 GPU 编号和输出目录，默认取 `GPUS=0` 与 `OUTPUT_DIR=本目录/output`。`BACKGROUND_ROOTS` 接受空格分隔的多个根目录。`DATASET_NAME=sim`、`COUNT=240000`、`SHARD_SIZE=1000`、`SEED=20261216`、`DELETE_SHARDS=1` 均可通过环境变量覆盖。第三个及后续位置参数交给准备阶段，物理与采样参数集中在 `multiscale_dataset.py` 顶部。
 
-单个信号的动态谱模型：
+| 参数 | 选项 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| 背景段长与复用 | `--segment-files` / `--scenes-per-segment` | `16` / `125` | 单次读入内存的连续 FITS 数（约 103 s）及每段生成的独立注入场景数 |
+| 目标 S/N 分布 | `--snr-range` / `--snr-index` | `3.5–100` / `1.4` | 初始密度 $\propto \text{S/N}^{-\alpha}$，强脉冲增强场景的主峰目标 S/N 取 60 至 260，峰后恢复振幅为 −20% |
+| DM 范围与低 DM 加密 | `--dm-range` / `--low-dm-fraction` | `5–4000` / `0.30` | 色散量范围（pc cm$^{-3}$）及在 `[dm_min, 200]` 对数加密抽样的比例 |
+| 负 DM 窗与贴边比例 | `--negative-dm-fraction` / `--edge-fraction` | `0.20` / `0.25` | 低 DM 信号允许负 `dm_start` 对称窗口的比例及四边贴边落点比例 |
+| 中心频率与带宽 | `--center-mhz` / `--bandwidth-mhz` | `1000–1500` / `50–500` | 中心频率均匀分布、频谱 FWHM 对数均匀分布（MHz） |
+| 脉宽与散射 | `--width-ms` / `--scatter-ms` | `0.2–500` / `0.01–100` | 本征子脉冲 FWHM 与 1 GHz 散射时标（15% 精确为 0），覆盖窄 FRB 至秒级 LPT |
+| 复杂结构与伴随脉冲 | `--subpulse-prob` / `--scint-prob` / `--companion-prob` | `0.45` / `0.30` / `0.30` | 多子脉冲簇（2 至 14 个分量）、频谱闪烁条纹及同窗多爆发共存比例。分组和同一热图 DM 行的最终正框中心采用 8 像素最小时间间距 |
+| 零 DM 硬负样本与过滤 | `--rfi-neg-prob` / `--zero-dm-fraction` | `0.05` / `0.40` | DM 固定为 0 的无框子带干扰场景比例及天文场景开启零 DM 时间掩码的概率 |
+| 量化模式 | `--packed2-fraction` | `0.25` | 2-bit 四分位量化场景比例 |
+| 时间倍率与窗口跨度 | `--time-factors` / `--block-sizes` / `--dm-spans` | `2..256` / `512..16384` / `64..4096` | 约 25% 的天文视角显式抽取 512 或 1024 点窗口与 128、256 或 512 的 DM 跨度，`dm_step = dm_span / 1024` |
+| 视角数与标注门槛 | `--views-per-signal` / `--positive-snr` | `8` / `4.0` | 每场景视角数与正框匹配 S/N 下限 |
 
-| 项 | 构建方式 |
-| --- | --- |
-| 参考时间 | `toa_raw` 是最高频通道的到达采样。 |
-| 色散延迟 | `t(f) = toa_raw + K_DM * DM * (f^-2 - f_ref^-2) / time_reso`，其中 `f_ref=max(freq)`，`K_DM=4148.808 s MHz^2 pc^-1 cm^3`。 |
-| 频率包络 | 高斯包络 `exp(-0.5*((f-center_freq)/sigma_freq)^2)`，`sigma_freq = bandwidth_fwhm / 2.355`。 |
-| 时间轮廓 | 本征高斯宽度 `sigma_time = width_fwhm / 2.355`。有散射时使用高斯卷积单边指数尾的 ex-Gaussian，并按通道峰值归一到 1。 |
-| 散射频率标度 | 先采 `tau_1ghz`，再算 `tau(f)=tau_1ghz*(f/1000 MHz)^-4`。代码内部等价地存 `scattering_ms_at_highest_freq`，再从最高频缩放到各通道。 |
-| 单通道幅度 | `per_channel_peak_snr = snr / sqrt(effective_channels_fwhm)`；`effective_channels_fwhm` 是频率包络大于 0.5 的通道数。 |
-| 注入值 | `delta = per_channel_peak_snr * frequency_envelope * pulse_profile * channel_std`，并入背景后 clip 到 `[0,255]`。 |
+高放大视角优先匹配窄脉冲。单峰与多分量包络的目标时长上限分别为视窗的 35% 与 65%。对目标 S/N 至少为 20 的宽脉冲或多分量场景，10% 会增强到 60 至 260，并在两个子脉冲宽度后叠加振幅为 −20% 的恢复分量。正框中心取真实 DM 行的局部净响应峰。同热图行的中心间隔至少 8 像素，保留信噪比较高的框。非负起点、跨度至少 512 的视角会跳过底边 8 像素内的截断半锥。
 
-## 参数范围和分布
+### 输出格式
 
-这些分布用于检测器训练，范围刻意比注入评估更宽，覆盖低 DM、弱信号、宽时宽和强散射情况。
+`centernet_dataset_<name>.h5` 包含以下五项。训练端按文件与场景编号分组切分。
 
-| 参数 | 范围 | 分布 |
+| 字段 | 类型与形状 | 内容 |
 | --- | --- | --- |
-| `dm_pc_cm3` | `[5, 4000]` | 均匀分布。 |
-| `snr` | `[1.5, 120]` | 对数均匀分布。 |
-| `width_ms_fwhm` | `[0.5, 50] ms` | 对数均匀分布。 |
-| `bandwidth_mhz_fwhm` | `[50, 500] MHz` | 对数均匀分布。 |
-| `center_freq_mhz` | 观测频带 `[freq_min, freq_max]` | 均匀分布；超出观测带的频率尾自然截断。 |
-| `scattering_ms_at_1ghz` | `0` 或 `[0.03, 80] ms` | 15% 精确为 `0`；其余对数均匀分布。 |
-| `toa_down` | scene 内合法 guard 区间 | 均匀分布；guard 保证完整色散响应和散射尾落在 scene 输出窗口内。 |
+| `images` | float16 (N, 512, 512) | gzip 级别 1，每图一个块 |
+| `annotations` | float32 (M, 5) | 图像编号、左边界、上边界、宽、高。负样本后四项均为 −1 |
+| `original_slice` | int32 (N,) | 同一注入场景共用首帧编号 |
+| `original_filename` | UTF-8 (N,) | 主爆发到达时所在的背景文件名 |
+| `original_path` | UTF-8 (N,) | 背景文件路径 |
 
-每个物理信号会派生多个 detector crop。crop 视角属于训练增强：
+`centernet_dataset_<name>_annotations.json` 用从零开始的帧号字符串索引框列表。负样本值为 `[[-1.0,-1.0,-1.0,-1.0]]`。
 
-| 参数 | 取值 | 分布 |
-| --- | --- | --- |
-| `crop_dm_span` | `512, 768, 1024, 1536, 2048, 3072, 4096` | 离散均匀抽样。 |
-| `crop_time_width` | `1024, 2048, 4096, 8192, 16384` 中不超过当前 `scene_output_down` 的值 | 离散均匀抽样。 |
-| `split_index` | `full/lower/upper` | 先以 55% 选 `full`；其余 45% 按中心频率偏向对应半带，75% 选匹配半带、25% 回到 `full`。 |
-| x 方向落点 | 512 像素图中的横坐标 | 42% 贴低/高边，58% 落在 `[96,416]` 中央区。 |
-| y 方向落点 | 512 像素图中的纵坐标 | 48% 贴低/高边，52% 落在 `[96,416]` 中央区。 |
+---
 
-每次运行会把这些范围写入输出 H5 旁边的 `.config.json`，每张图的实际参数写入 `.metadata.jsonl`。
-
-## 生成完整训练集
-
-```bash
-cd /path/to/dataset_generation
-RAW_DIR=/path/to/rawdata \
-PY="$(command -v python)" \
-SHARDS_PER_WAVE=4 \
-./run_generation.sh
-```
-
-脚本会先写每个 shard，再调用 `merge_shards.py` 合并，最后调用 `inspect_dataset.py` 做抽样检查。
-
-主要输出：
-
-| 文件 | 说明 |
-| --- | --- |
-| `centernet_dataset_sim50000_max3.h5` | 合并后的训练 H5。 |
-| `centernet_dataset_sim50000_max3_annotations.json` | 从 H5 导出的逐图 bounding-box JSON，便于独立检查。 |
-| `centernet_dataset_sim50000_max3.config.json` | 生成和合并参数。 |
-| `centernet_dataset_sim50000_max3.metadata.jsonl` | 每张图的来源、注入和裁切信息。 |
-| `centernet_dataset_sim50000_max3.inspect.json` | 抽样检查摘要。 |
-| `centernet_dataset_sim50000_max3_visual_inspect.json` | contact-sheet 抽样所用帧及其统计。 |
-| `centernet_dataset_sim50000_max3_contact.png` | 可视化 contact sheet。 |
-| `centernet_dataset_sim50000_max3.merge.log` | shard 合并日志。 |
-| `shards_50000/shard_*.h5` / `shard_*.log` | 合并前的 shard 数据和各 shard 运行日志。 |
-
-生成完成后，把 H5 通过目标训练程序的 `--data-path` 传入。训练代码读取 H5 内的
-`annotations`，外部 `_annotations.json` 用于独立检查。
-
-## 小规模检查
-
-先用 dry-run 确认参数、输入文件和输出路径：
-
-```bash
-cd /path/to/dataset_generation
-python generate_dataset.py \
-  --rawdata-dir ./rawdata \
-  --output ./test_multifit.h5 \
-  --unique-signals 100 \
-  --crops-per-signal 4 \
-  --dry-run
-```
-
-实际写一个小 H5：
-
-```bash
-python generate_dataset.py \
-  --rawdata-dir ./rawdata \
-  --output ./test_multifit.h5 \
-  --unique-signals 100 \
-  --crops-per-signal 4 \
-  --signals-per-batch 200 \
-  --max-objects-per-image 3
-```
-
-检查输出：
-
-```bash
-python inspect_dataset.py \
-  ./test_multifit.h5 \
-  --json ./test_multifit.inspect.json \
-  --contact-sheet ./test_multifit_contact.png
-```
-
-## H5 内容
-
-主 H5 中保留训练需要的图像和标注字段：
-
-- `images`：512 x 512 time-DM 图像。
-- `annotations`：形状为 `(M, 5)`；每行依次是
-  `image_index, left, top, width, height`。
-- `original_filename`、`original_path`、`original_slice`：背景文件和切片来源。
-
-类别、DM/time 位置、信号物理参数和背景来源等扩展信息保存在配套
-JSON/JSONL 中；复查训练数据时优先结合 metadata 和 contact sheet。
-
-## 运行注意事项
-
-- 重新跑同一输出目录前先确认旧 shard 是否要保留，避免新旧 shard 混合。
-- 本目录负责生成检测器训练数据；模型结构和训练策略由使用该 H5 的训练程序管理。
+<p align="center"><sub>DRAFTS Dataset Generation · Unified raw time-frequency injection and multiscale time–DM datasets</sub></p>

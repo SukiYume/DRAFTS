@@ -1,221 +1,150 @@
-# DRAFTS 注入基准
+<h1 align="center">DRAFTS · Injection Benchmark</h1>
 
-本目录用于评估 DRAFTS 搜索链路：把模拟 FRB 注入真实 FAST 背景，生成 raw8/packed2 FITS，调用搜索 runtime，匹配 truth manifest，并汇总召回、误报和量化影响。目录内的 `search_runtime/` 包含完整的 detector、binary 模型定义和搜索核心，整个目录可以单独复制运行。
+<p align="center">
+  <strong>受控 FRB 注入基准：raw8 / packed2 生成、DRAFTS 搜索评估、跨批汇总与 PRESTO 盲搜对照</strong><br>
+  基于真实 FAST 背景定量测量召回率、定位误差、误报率及 2-bit 量化损失，目录整体可独立部署运行。
+</p>
 
-## 环境
+<p align="center">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
+  <img alt="CuPy + PyTorch" src="https://img.shields.io/badge/Runtime-CuPy%20%2B%20PyTorch-ee4c2c">
+  <a href="https://huggingface.co/TorchLight/DRAFTS"><img alt="Models" src="https://img.shields.io/badge/HuggingFace-Models-ffb000"></a>
+  <a href="../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
+</p>
 
-安装本目录的 Python 依赖，并另外安装与 CUDA 匹配的 CuPy：
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#workflow">Workflow</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#presto-baseline">PRESTO baseline</a> ·
+  <a href="#configuration">Configuration</a>
+</p>
+
+---
+
+## Overview
+
+本目录实现 DRAFTS 搜索链路的端到端受控注入评估体系，自带完整的 `search_runtime/`（含同步的模型定义与基准搜索核）和 `presto_runtime/`（PRESTO 盲搜对照），不依赖仓库其他目录即可独立运行。注入采用 5 维 Latin-hypercube 分层采样与白化二维模板 L2 范数定标（`fluence_snr`），候选评估先做直径约束的事件聚类，再用二分图最大基数最小代价一对一匹配计算召回与误报。
+
+| 路径 | 职责 |
+| --- | --- |
+| `run_campaign.py` | 注入评估主控脚本，支持完整流水线、`--generate-only` 与 `--search-only` |
+| `generate_injections.py` | 向全长 FAST FITS 注入模拟暂现源，生成 raw8 与 2-bit packed2 数据及 `truth_manifest.jsonl`；与 `dataset_generation/generate_injections.py` 逐字同步 |
+| `signal_injection.py` | 统一时频注入模型（支持单脉冲、多子脉冲与闪烁调制、箱内积分、白化二维模板 L2 定标、亚 LSB 无偏 8-bit 舍入与 2-bit 量化）；与 `dataset_generation/signal_injection.py` 逐字同步 |
+| `launch_search.py` | 将单个注入目录按 GPU 切分为多 section 并行调用 `search_runtime/t-blind-section.py` |
+| `evaluate_results.py` | 候选事件聚类、全局一对一真值匹配、误差统计与单批召回曲线/热图 |
+| `aggregate_results.py` | 跨批次合并单批结果，生成全参数二维 recall / precision_proxy 热图与量化损失图 |
+| `matching.py` | DRAFTS 与 PRESTO 共用的稀疏二分图最大基数最小代价匹配 |
+| `search_runtime/` | 注入基准搜索运行时；`binary_model.py`、`centernet_model.py`、`centernet_eval.py` 与上游训练目录保持逐字同步 |
+| `presto_runtime/` | PRESTO 盲搜单脉冲基线（`run_search.py`）、阈值包导出（`export_threshold_data.py`）、离线阈值扫描（`sweep_thresholds.py`）与断点收尾（`finalize_existing_run.py`） |
+
+## Workflow
+
+```mermaid
+flowchart LR
+    A["FAST Background FITS"] --> B["generate_injections.py<br/>raw8 + packed2 + truth"]
+    B --> C["launch_search.py<br/>DRAFTS search_runtime"]
+    C --> D["evaluate_results.py<br/>Event Clustering + Matching"]
+    D --> E["aggregate_results.py<br/>Heatmaps + Summary"]
+    B --> F["presto_runtime/run_search.py<br/>PRESTO Blind Baseline"]
+    F --> G["export_threshold_data.py<br/>sweep_thresholds.py"]
+```
+
+## Installation
+
+安装本目录 Python 依赖及匹配节点 CUDA 版本的 CuPy：
 
 ```bash
 python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
 ```
 
-检测器和二分类器权重放入 `search_runtime/models/`。PRESTO 对照搜索需要系统中另外安装 PRESTO，DRAFTS 注入、搜索、匹配和汇总流程不依赖仓库中的其他目录。
-
-## 流程
-
-```text
-generate_injections.py
-  -> simdata/<run_label>_bXX_{raw8,packed2} + truth_archive/<run_label>_bXX_{raw8,packed2}
-  -> run_campaign.py / launch_search.py 调用 search_runtime
-  -> evaluate_results.py 匹配 truth 和 candidates
-  -> aggregate_results.py 汇总 batch 指标
-```
-
-`run_campaign.py` 是主入口。它支持完整流程、只生成注入数据、只复用已有注入数据重新搜索三种模式。
-
-## 文件职责
-
-| 路径 | 用途 |
-| --- | --- |
-| `run_campaign.py` | 注入评估主控脚本，负责分 batch 生成、搜索、分析和汇总。 |
-| `generate_injections.py` | 生成注入后的 raw8/packed2 FITS 和 `truth_manifest.jsonl`。 |
-| `injection_model.py` | 注入用动态谱基本函数：高斯频率包络、散射高斯时间 profile、色散延迟常数和 fluence S/N 归一化。参数采样在 `generate_injections.py` 中完成。 |
-| `launch_search.py` | 单 batch 的 DRAFTS 多 section 搜索封装，调用 `search_runtime/`。 |
-| `evaluate_results.py` | 读取 truth 与候选表，做 source/event 匹配和误报统计。 |
-| `aggregate_results.py` | 汇总多个 batch 的分析结果。 |
-| `matching.py` | DRAFTS 与 PRESTO 共用的最大基数、最小代价一对一匹配。 |
-| `search_runtime/` | 注入基准专用搜索运行时。运行前需要把检测器和 binary 分类器权重放入 `search_runtime/models/`。 |
-| `presto_runtime/` | PRESTO blind-search 基线、快速汇总和阈值重画脚本。 |
-| `simdata/` | 运行时生成的大体积 raw8/packed2 注入 FITS，供 DL 和 PRESTO 共用。 |
-| `truth_archive/` | 每个 batch/量化版本的 `truth_manifest.jsonl` 和 `run_config.json`，供 DL 和 PRESTO 共用。 |
-| `runs/` | DL 搜索、分析、汇总和日志目录；大体积注入 FITS 与其分开保存。 |
-
-`search_runtime/` 是注入基准的自包含运行时。`binary_model.py`、`centernet_model.py` 和
-`centernet_eval.py` 与生产搜索共享模型定义；benchmark core、gate 和 section wrapper
-使用由 campaign 固定的评估接口，包括 candidate/proposal manifest、重叠 DM window、
-classifier time downsample 和物理 TOA-DM 去重。移植生产搜索实现时需要同步适配
-`launch_search.py` 的参数契约，并运行 campaign dry-run 与 benchmark 测试确认输出可比性。
-
-## 注入信号模型
-
-注入基准使用与训练 H5 生成相同的物理动态谱形式，但参数范围更窄，目标是可控评估搜索召回、误报和 raw8/packed2 量化影响。
-
-单个注入源的构建方式：
-
-| 项 | 构建方式 |
-| --- | --- |
-| 参考时间 | `highest_freq_toa_global_raw_sample` 是最高频通道到达时刻，作为 truth manifest 的统一时间轴。 |
-| 色散延迟 | `t(f) = t_high + K_DM * DM * (f^-2 - f_ref^-2) / time_reso`，其中 `f_ref=max(freq)`，`K_DM=4148.808 s MHz^2 pc^-1 cm^3`。 |
-| 频率包络 | 高斯包络，`sigma_freq_mhz = bandwidth_mhz_fwhm / 2.355`。中心频率在观测带均匀抽样，带外尾部由有限观测带截断。 |
-| 时间轮廓 | `sigma_time_ms = width_ms_fwhm / 2.355`。无散射或散射很弱时为纯高斯；其余情况使用峰值归一的 ex-Gaussian 散射 profile。 |
-| 散射频率标度 | `tau(f) = tau_1ghz * (f/1000 MHz)^-4`。truth 中同时保存 `scattering_ms_at_1ghz` 和最高频处的 `scattering_ms_at_highest_freq`。 |
-| Fluence S/N | 对白化后的二维模板 `T(c,t) = E(c) * P(c,t)` 计算 `template_l2_norm = sqrt(sum(T^2))`。`fluence_snr` 定义为该模板的理想匹配滤波 S/N。 |
-| 单通道峰值幅度 | `per_channel_peak_snr = fluence_snr / template_l2_norm`。这一归一化同时计入时间宽度、散射拖尾、频率包络和观测带边界截断。 |
-| raw8 注入 | `per_channel_peak_snr * frequency_envelope * pulse_profile * channel_std` 加到 Stokes-I 背景上，四舍五入并 clip 到 `[0,255]`。 |
-| packed2 注入 | 先在 raw8/Stokes-I 空间累加同一模型，再按频率通道量化成 2-bit packed 输出。 |
-
-在各通道噪声独立且经 `channel_std` 白化为单位方差的条件下，
-`sqrt(sum((injected_signal / channel_std)^2)) = fluence_snr`。因此相同的
-`fluence_snr` 对不同脉宽、散射和带宽具有统一含义。
-
-## 参数范围和分布
-
-`generate_injections.py` 对 5 个核心维度使用 Latin-hypercube stratified unit cube，再映射到物理参数；这样每个 campaign 内参数覆盖更均匀，适合做 completeness 和分箱图。
-
-| 参数 | 范围 | 分布 |
-| --- | --- | --- |
-| `dm_pc_cm3` | `[100, 2000]` | Latin-hypercube 分层均匀分布。 |
-| `fluence_snr` | `[3, 100] sigma` | Latin-hypercube 分层对数均匀分布；数值为白化二维模板的理想匹配滤波 S/N。 |
-| `width_ms_fwhm` | `[1, 20] ms` | Latin-hypercube 分层对数均匀分布。 |
-| `bandwidth_mhz_fwhm` | `[50, 500] MHz` | Latin-hypercube 分层对数均匀分布。 |
-| `scattering_ms_at_1ghz` | `0` 或 `[0.03, 10] ms` | 15% 精确为 `0`；其余 Latin-hypercube 分层对数均匀分布。 |
-| `center_freq_mhz` | 观测频带 `[freq_min, freq_max]` | 在生成 truth 行时均匀分布。 |
-| `highest_freq_toa_global_raw_sample` | `inject_file_first..inject_file_last` 覆盖的样本窗口 | 合法窗口内均匀抽样；每个注入保留至少 `0.24 s` 间隔，并使用 `0.18 s` 或模型支持宽度作为边界 guard。 |
-
-TOA 放置最多尝试 1024 次。给定窗口、注入数量、边界 guard 和最小间距需要同时满足；
-否则 `generate_injections.py` 抛出 `ValueError` 并终止该批生成。可扩大注入文件范围、
-减少底层 `--count`（campaign 入口为
-`--count-per-batch`），或显式调整间距参数。
-
-每个 raw8/packed2 输出目录都会写 `run_config.json` 和 `truth_manifest.jsonl`。
-`run_config.json` 记录参数范围、分布和 fluence S/N 定义；`truth_manifest.jsonl`
-记录每个注入源的实际 DM、`fluence_snr`、宽度、带宽、中心频率、散射、TOA，
-以及 `template_l2_norm`、`frequency_integrated_peak_snr` 和
-`per_channel_peak_snr` 等诊断量。
-
-## 权重和 runtime
-
-把需要评估的 `.pth` 放到 `search_runtime/models/`，并在命令行显式指定：
-
-- `--detector-type centernet_conv_tiny`
-- `--detector-ckpt models/<detector-weight>.pth`
-- `--classifier-ckpt models/binary_best_model_conv_small_ema.pth`
-- `--classifier-model-name convnext_small`
-
-本文给出的 v10/1024-ds2 参考基线使用
-`object_best_model_centernet_conv_tiny_ema_v10.pth` 和
-`binary_best_model_conv_small_ema.pth`。
-
-两份默认权重公开发布在
-[DRAFTS Hugging Face 模型仓库](https://huggingface.co/TorchLight/DRAFTS)。
-文件名和 SHA-256 同时记录在
-[`search_runtime/models/PUT_WEIGHTS_HERE.txt`](search_runtime/models/PUT_WEIGHTS_HERE.txt)。
+下载默认检测器与分类器权重放入 `search_runtime/models/`（文件名与校验说明见 `search_runtime/models/PUT_WEIGHTS_HERE.txt`）：
 
 ```bash
 mkdir -p search_runtime/models
-curl -fL \
-  -o search_runtime/models/object_best_model_centernet_conv_tiny_ema_v10.pth \
-  https://huggingface.co/TorchLight/DRAFTS/resolve/main/object_best_model_centernet_conv_tiny_ema_v10.pth
-curl -fL \
-  -o search_runtime/models/binary_best_model_conv_small_ema.pth \
-  https://huggingface.co/TorchLight/DRAFTS/resolve/main/binary_best_model_conv_small_ema.pth
+curl -fL -o search_runtime/models/object_best_model_centernet_conv_tiny_ema_v10.pth https://huggingface.co/TorchLight/DRAFTS/resolve/main/object_best_model_centernet_conv_tiny_ema_v10.pth
+curl -fL -o search_runtime/models/binary_best_model_conv_small_ema.pth https://huggingface.co/TorchLight/DRAFTS/resolve/main/binary_best_model_conv_small_ema.pth
 ```
 
-## 只生成注入数据
+## Quick start
 
-复用同一批注入数据比较不同模型时，先生成一次注入数据：
+### 单目录搜索与评估
+
+同一份注入目录包含 `*.fits` 和 `truth_manifest.jsonl`，两条命令分别将统计写到 `analysis/summary_metrics.json` 与 `run_summary.json`。使用新的输出目录可保持各次运行相互独立。
 
 ```bash
-cd /path/to/injection_benchmark
-python run_campaign.py \
-  --background-dir /path/to/rawdata \
-  --work-root /path/to/injection_benchmark/runs \
-  --sim-root /path/to/injection_benchmark/simdata \
-  --truth-root /path/to/injection_benchmark/truth_archive \
-  --run-label my_injection_10000 \
-  --batches 20 \
-  --count-per-batch 500 \
-  --gpu-num 8 \
-  --gpu-ids 0,1,2,3,4,5,6,7 \
-  --generate-only \
-  --keep-injected-fits
+python generate_injections.py --background-dir /path/to/rawdata --output-root simdata --run-label demo --count 64
+GPUS=0,1 bash run_centernet.sh simdata/demo_raw8 results/centernet_demo
+GPUS=0 WORKERS=1 bash run_presto.sh simdata/demo_raw8 results/presto_demo
 ```
 
-如果只需要单独检查注入 FITS 生成，可直接用底层脚本：
+两个脚本都接受 `DATA_PATH`、`OUTPUT_DIR`、`GPUS`、`DM_MIN`、`DM_STEP`。CenterNet 还可设 `DETECTOR_CKPT`、`CLASSIFIER_CKPT`、`DET_PROB`、`CLASS_THRESHOLD`、`DM_RANGE`、`TIME_FACTOR` 和 `BLOCK_SIZE`。相对权重路径从 `search_runtime/` 解析。每段独立输出候选清单。评估按块首文件的全局编号和块内原始采样偏移还原到达时间，再聚类并做一对一匹配。
+
+PRESTO 使用支持 `-cuda` 的 `prepsubband`，另可设 `DM_MAX`、`THRESHOLD` 和 `PRESTO_SCRATCH_ROOT`。单批模式从真值读取每文件采样数和时间分辨率。搜索失败时进程返回非零，已完成部分单独统计。
+
+### 1. 生成可复用的注入数据（`--generate-only`）
 
 ```bash
-python generate_injections.py \
-  --background-dir /path/to/rawdata \
-  --output-root ./simdata \
-  --run-label demo001 \
-  --count 64 \
-  --dry-run
+python run_campaign.py --background-dir /path/to/rawdata --work-root ./runs --sim-root ./simdata --truth-root ./truth_archive --run-label my_injection_10000 --batches 20 --count-per-batch 500 --gpu-num 8 --gpu-ids 0,1,2,3,4,5,6,7 --generate-only --keep-injected-fits
 ```
 
-去掉 `--dry-run` 后会写 `simdata/demo001_raw8`、`simdata/demo001_packed2`、`run_config.json` 和 `truth_manifest.jsonl`。
+单独验证单批注入可使用 `python generate_injections.py --background-dir /path/to/rawdata --output-root ./simdata --run-label demo001 --count 64 --dry-run`。
 
-## 复用注入数据重新搜索
-
-下面的命令复现 v10/1024-ds2 参考搜索配置。`run-label` 只是本次 campaign 的标识，
-可以替换成不会与已有结果冲突的名称。
+### 2. 复用注入数据执行搜索与评估（`--search-only`）
 
 ```bash
-cd /path/to/injection_benchmark
-python run_campaign.py \
-  --work-root /path/to/injection_runs/runs \
-  --sim-root /path/to/injection_runs/simdata \
-  --truth-root /path/to/injection_runs/truth_archive \
-  --run-label v10_det03_injection_10000 \
-  --batches 20 \
-  --count-per-batch 500 \
-  --search-only \
-  --overwrite-search \
-  --runtime-dir ./search_runtime \
-  --gpu-num 8 \
-  --gpu-ids 0,1,2,3,4,5,6,7 \
-  --detector-type centernet_conv_tiny \
-  --detector-ckpt models/object_best_model_centernet_conv_tiny_ema_v10.pth \
-  --classifier-ckpt models/binary_best_model_conv_small_ema.pth \
-  --classifier-model-name convnext_small \
-  --class-block-size 1024 \
-  --class-time-downsample 2 \
-  --classifier-batch-size 64 \
-  --source-dm-tolerance 60 \
-  --source-time-tolerance-ms 30 \
-  --poll-seconds 30
+python run_campaign.py --work-root ./runs --sim-root ./simdata --truth-root ./truth_archive --run-label my_injection_10000 --batches 20 --count-per-batch 500 --search-only --overwrite-search --runtime-dir ./search_runtime --gpu-num 8 --gpu-ids 0,1,2,3,4,5,6,7 --detector-type centernet_conv_tiny --detector-ckpt models/object_best_model_centernet_conv_tiny_ema_v10.pth --classifier-ckpt models/binary_best_model_conv_small_ema.pth --classifier-model-name convnext_small --class-block-size 512 --classifier-batch-size 64 --source-dm-tolerance 60 --source-time-tolerance-ms 30 --poll-seconds 30
 ```
 
-## 分析和汇总
+如需手动复算单批分析或跨批汇总，可分别运行 `evaluate_results.py` 与 `aggregate_results.py`。默认路径可通过环境变量 `INJECTION_BENCHMARK_ROOT`、`INJECTION_WORK_ROOT`、`INJECTION_SIM_ROOT`、`INJECTION_TRUTH_ROOT` 覆盖。
 
-`run_campaign.py` 正常完成后会自动分析和汇总。需要手动复查时，可分别运行：
+## PRESTO baseline
+
+PRESTO 对照要求环境中可调用 `rfifind`、`prepsubband` 与 `single_pulse_search.py`，并配置具有足够临时空间的 `--scratch-root`（或环境变量 `PRESTO_SCRATCH_ROOT`）。每个待搜 FITS 默认附带左右各 1 个上下文文件以覆盖高 DM 延迟，消色散后裁回中心 FITS 计分。
+
+完整盲搜命令：
 
 ```bash
-python evaluate_results.py \
-  --truth /path/to/injection_benchmark/truth_archive/<run_label>_bXX_raw8/truth_manifest.jsonl \
-  --candidates /path/to/candidates.csv \
-  --output-dir /path/to/analysis \
-  --source-dm-tolerance 60 \
-  --source-time-tolerance-ms 30
-
-python aggregate_results.py \
-  --analysis-root /path/to/runs/<run_label>/analysis \
-  --output-dir /path/to/runs/<run_label>/aggregate
+cd presto_runtime
+python run_search.py --run-label my_injection_10000 --sim-root ../simdata --truth-root ../truth_archive --output-root ./results/presto_blind --scratch-root /path/to/presto_scratch --mode blind --batches 0-19 --quantizations raw8,packed2 --workers 8 --gpu-ids 0,1,2,3,4,5,6,7 --search-all-files --dm-min 100 --dm-max 2000 --dm-step 1 --dm-block-size 300 --nsub 1024 --retry-nsub 4096 --numout 131072 --context-left-files 1 --context-right-files 1 --crop-dat-to-center --downsamp 1 --rfifind-time 1 --xargs-chunk 408 --xargs-procs 12 --maxwidth 2 --threshold 3.0 --source-dm-tolerance 60 --source-time-tolerance-ms 30 --event-dedup-dm-tolerance 60 --event-dedup-time-tolerance-ms 30 --overwrite
 ```
 
-DL 与 PRESTO 的候选先按时间/DM 容差形成事件，但事件内任意两成员都必须满足整体直径
-限制，避免单链式 `A≈B≈C` 把相距过远的 A/C 桥接成一个事件。truth-event 分配随后在
-所有合法边上做“最大匹配数优先、总归一化距离最小”的一对一全局匹配，使结果独立于
-truth 输入顺序，并保留可达到的最大召回。
+完成后可导出紧凑阈值扫描包并离线重算多个 sigma 阈值（若后处理中断，可用 `finalize_existing_run.py` 校验并补齐 `run_summary.json`）：
 
-## 运行注意事项
+```bash
+python export_threshold_data.py --result-root ./results/presto_blind --output-dir ./results/presto_blind/threshold_sweep_package --source-dm-tolerance 60 --source-time-tolerance-ms 30
+python sweep_thresholds.py --package-dir ./results/presto_blind/threshold_sweep_package --output-dir ./results/presto_blind/threshold_sweeps --thresholds 3,5,7 --source-dm-tolerance 60 --source-time-tolerance-ms 30 --localize-dm-tolerance 25 --localize-time-tolerance-ms 30
+python finalize_existing_run.py --result-root ./results/presto_blind --package-dir ./results/presto_blind/threshold_sweep_package --threshold-sweep-dir ./results/presto_blind/threshold_sweeps --threshold 3
+```
 
-- 默认根目录环境变量为 `INJECTION_BENCHMARK_ROOT`。`INJECTION_WORK_ROOT`、
-  `INJECTION_SIM_ROOT` 和 `INJECTION_TRUTH_ROOT` 可分别覆盖运行、注入数据和 truth
-  目录。
-- 注入 FITS 体积很大。只有需要复用同一批注入数据做模型对比时才使用 `--keep-injected-fits`。
-- `--search-only` 依赖 `simdata/` 和 `truth_archive/` 中已有的注入数据；truth manifest 需要包含当前生成器写出的 `fluence_snr` 字段。
-- `--overwrite-search` 只用于替换搜索、分析和汇总产物；它不负责重新生成注入 truth。
-- PRESTO 基线的环境要求、完整 blind-search 命令和阈值扫描见
-  [`presto_runtime/README.md`](presto_runtime/README.md)。
+## Configuration
+
+### 注入物理参数分布
+
+| 参数 | 范围 | 抽样分布 |
+| --- | --- | --- |
+| `dm_pc_cm3` | `[100, 2000]` pc cm$^{-3}$ | Latin-hypercube 分层均匀 |
+| `fluence_snr` | `[3, 100]` $\sigma$ | Latin-hypercube 分层对数均匀（白化二维模板理想匹配滤波 S/N） |
+| `width_ms_fwhm` | `[1, 20]` ms | Latin-hypercube 分层对数均匀 |
+| `bandwidth_mhz_fwhm` | `[50, 500]` MHz | Latin-hypercube 分层对数均匀 |
+| `scattering_ms_at_1ghz` | `0`（15%）或 `[0.03, 10]` ms | 其余 85% Latin-hypercube 分层对数均匀，$\tau \propto f^{-4}$ |
+| `center_freq_mhz` | 观测频带 | 均匀分布，有限带宽截断带外尾部 |
+
+### 关键运行参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--batches` / `--count-per-batch` | `20` / `500` | 批次数与每批注入数 |
+| `--det-prob` / `--class-threshold` | `0.30` / `0.5` | CenterNet 检测阈值与 ConvNeXt 分类阈值 |
+| `--class-block-size` | `512` | 分类窗口的搜索采样数 |
+| `--dm-min` / `--dm-range` / `--dm-step` | `0` / `2048` / `0.5` | CenterNet 的 DM 起点、物理跨度和步长。跨度除以步长须为 1024 的正整数倍 |
+| `--dm-tolerance` / `--time-tolerance-ms` | `25.0` / `30.0` | 严格定位容差 |
+| `--source-dm-tolerance` / `--source-time-tolerance-ms` | `60.0` / `30.0` | 源级关联容差（用于 recall 计入与误报排除） |
+
+真实背景包含天体暴发与 RFI，未匹配到注入源的检测事件会统一计入 `false_positive_count`，因此 `precision_proxy` 混入了背景真实信号与算法误报，解读时需与 recall 结合分析。
+
+---
+
+<p align="center"><sub>DRAFTS Injection Benchmark · Controlled raw8/packed2 recall and PRESTO baseline evaluation</sub></p>

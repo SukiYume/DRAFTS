@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# 单次拉起一个 CenterNet 模型的多卡 DDP 训练（本套件只做 centernet）。
+# 拉起单个 CenterNet 模型的单卡或多卡训练。
 #
-# Usage:
+# 用法：
 #   ./train.sh "<gpu_ids>" <model>
 #
-# Examples:
+# 示例：
 #   ./train.sh "4,5,6,7" centernet-resnet18
 #   ./train.sh "4,5,6,7" centernet-conv-tiny
 #   ./train.sh "4,5,6,7" centernet-conv-small
 #   BATCH_SIZE=32 EPOCHS=100 ./train.sh "0,1" centernet-resnet18
 #
-# Models:
+# 模型：
 #   centernet-resnet18   ->  centernet_train.py --backbone resnet18
 #   centernet-conv-tiny  ->  centernet_train.py --backbone convnext_tiny
 #   centernet-conv-small ->  centernet_train.py --backbone convnext_small
@@ -27,13 +27,12 @@ fi
 
 gpu_ids=$1
 model=$2
-extra_args=("${@:3}")
 
 # 可通过环境变量覆盖
 data_path=${DATA_PATH:-${SCRIPT_DIR}/Data}
 epochs=${EPOCHS:-50}
-num_workers=${NUM_WORKERS:-16}
-master_port=${MASTER_PORT:-$((RANDOM % 500 + 29500))}
+num_workers=${NUM_WORKERS:-32}
+work_dir=${WORK_DIR:-${SCRIPT_DIR}/work/runtime}
 
 IFS=',' read -ra gpu_arr <<< "$gpu_ids"
 nproc_per_node=${#gpu_arr[@]}
@@ -68,28 +67,29 @@ case "$model" in
     ;;
 esac
 
+log_dir=${LOG_DIR:-$log_dir}
 mkdir -p "$log_dir"
+mkdir -p "$work_dir"
+export TMPDIR="$work_dir"
 
 echo "================================================================"
 echo "  Model        : $model"
 echo "  GPUs         : $gpu_ids  (nproc_per_node=$nproc_per_node)"
 echo "  Log dir      : $log_dir"
-echo "  Master port  : $master_port"
 echo "  Batch/Epochs : $batch_size / $epochs"
 echo "  Started      : $(date)"
 echo "================================================================"
 
-torchrun \
-  --nproc_per_node "$nproc_per_node" \
-  --master_port "$master_port" \
-  "${SCRIPT_DIR}/centernet_train.py" \
+python -B -u "${SCRIPT_DIR}/centernet_train.py" \
+  --launch-distributed "$nproc_per_node" \
   "${model_args[@]}" \
   --data-path "$data_path" \
   --log-dir "$log_dir" \
   --batch-size "$batch_size" \
   --epochs "$epochs" \
   --num-workers "$num_workers" \
+  --work-dir "$work_dir" \
   --amp \
-  "${extra_args[@]}"
+  "${@:3}"
 
 echo "[done] $model finished at $(date)"

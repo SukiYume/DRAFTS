@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 单次拉起一个 binary 分类器的多卡 DDP 训练。
+# 单次拉起一个 binary 分类器的单卡或多卡训练。
 #
 # Usage:
 #   ./train.sh "<gpu_ids>" <model>
@@ -76,6 +76,7 @@ case "$model" in
     ;;
 esac
 
+log_dir=${LOG_DIR:-$log_dir}
 mkdir -p "$log_dir"
 
 echo "================================================================"
@@ -87,9 +88,11 @@ echo "  Batch/Epochs : $batch_size / $epochs   (batch=0 → auto-pick in binary_
 echo "  Started      : $(date)"
 echo "================================================================"
 
-torchrun \
-  --nproc_per_node "$nproc_per_node" \
-  --master_port "$master_port" \
+launch=(python -B)
+if (( nproc_per_node > 1 )); then
+  launch+=(-m torch.distributed.run --nproc_per_node "$nproc_per_node" --master_port "$master_port")
+fi
+"${launch[@]}" \
   "${SCRIPT_DIR}/binary_train.py" \
   "${model_args[@]}" \
   --data-path "$data_path" \
@@ -97,6 +100,6 @@ torchrun \
   --batch-size "$batch_size" \
   --epochs "$epochs" \
   --num-workers "$num_workers" \
-  --amp
+  --amp "${@:3}"
 
 echo "[done] $model finished at $(date)"

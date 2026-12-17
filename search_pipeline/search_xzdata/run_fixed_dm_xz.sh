@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# 压缩 FITS (.fits.xz) 的固定 DM 批处理控制器：校验并解压单个 unit、按 section 提交 PBS 搜索并在 WAIT_TOA 暂停等待人工确认。
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -54,7 +55,7 @@ Usage:
 The controller extracts one manifest unit, submits its fixed-DM search sections,
 and stops at WAIT_TOA. It does not cut or calibrate candidates. Configuration is
 provided through XZ_SEARCH_* variables; use an FRB-specific wrapper for routine
-runs. See README.md for the required variables and manifest format.
+runs. See ../README.md for the required variables and manifest format.
 EOF
 }
 
@@ -211,9 +212,9 @@ list_units() {
 
 prepare_unit() {
     local state_dir="$1" unit_root="$2" data_dir="$3" list_file="$4"
-    local found_count extracted_count temp_count existing_count
+    local found_count extracted_count existing_count
     local expected_bytes available_bytes required_bytes
-    local size_report expected_sizes size_rows file_name expected_size actual_size bad_sizes=0
+    local size_report expected_sizes size_rows
     local -a xz_files
 
     [[ -d "$source_dir" ]] || die "Missing source directory: $source_dir"
@@ -264,33 +265,13 @@ prepare_unit() {
         die "Extraction failed for $unit_id"
     fi
 
+    # extract_xz.sh has already verified every decompressed size and installed files atomically;
+    # only confirm that the staging directory holds exactly this unit's FITS
     extracted_count=$(find "$data_dir" -maxdepth 1 -type f -name '*.fits' | wc -l)
-    temp_count=$(find "$data_dir" -maxdepth 1 -type f \
-        \( -name '*.temp' -o -name '*.partial' \) | wc -l)
     [[ "$extracted_count" -eq "$expected_files" ]] || {
         touch "$state_dir/EXTRACT_FAILED"
         die "Extracted count mismatch: expected=$expected_files actual=$extracted_count"
     }
-    [[ "$temp_count" -eq 0 ]] || {
-        touch "$state_dir/EXTRACT_FAILED"
-        die "Temporary extraction markers remain"
-    }
-    while IFS=$'\t' read -r file_name expected_size; do
-        if [[ ! -f "$data_dir/$file_name" ]]; then
-            echo "[Validate] missing $file_name" >&2
-            bad_sizes=$((bad_sizes + 1))
-            continue
-        fi
-        actual_size=$(stat -c %s "$data_dir/$file_name")
-        if [[ "$actual_size" -ne "$expected_size" ]]; then
-            echo "[Validate] $file_name expected=$expected_size actual=$actual_size" >&2
-            bad_sizes=$((bad_sizes + 1))
-        fi
-    done < "$expected_sizes"
-    if ((bad_sizes > 0)); then
-        touch "$state_dir/EXTRACT_FAILED"
-        die "$bad_sizes FITS file(s) failed xz-size validation"
-    fi
 
     rm -f "$state_dir/EXTRACTING" "$state_dir/EXTRACT_FAILED"
     touch "$state_dir/EXTRACTED"

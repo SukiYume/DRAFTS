@@ -7,9 +7,6 @@ opencv-python
 torch
 torchvision
 tqdm
-pytest
 
-# Install the CuPy build matching the node's CUDA toolkit separately, for
-# example: python -m pip install cupy-cuda12x
-# PRESTO is required only for presto_runtime/ searches and is installed
-# independently from the Python environment.
+# 按节点 CUDA 版本单独安装匹配的 CuPy，例如：python -m pip install cupy-cuda12x
+# PRESTO 仅在运行 presto_runtime/ 对照搜索时单独安装

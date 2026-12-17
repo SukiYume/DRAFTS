@@ -1,15 +1,12 @@
-# Core Python dependencies for the deployable DRAFTS search runtime.
+# DRAFTS 搜索 runtime 的核心 Python 依赖
 numpy
 astropy
+scipy
 matplotlib
 seaborn
-tqdm
 opencv-python
 torch
 torchvision
 
-# Install a CuPy build that matches the node's CUDA toolkit separately, for
-# example: python -m pip install cupy-cuda12x
-#
-# The optional Numba detector benchmark also requires:
-# python -m pip install numba
+# 请单独安装与目标节点 CUDA toolkit 匹配的 CuPy 构建，例如：
+# python -m pip install cupy-cuda12x

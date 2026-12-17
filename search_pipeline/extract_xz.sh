@@ -1,17 +1,16 @@
 #!/bin/bash
-# 批量并发解压 xz 文件。source 既可以是「含 xz 路径的列表文件」也可以是「含 xz 文件的目录」，
-# 脚本自动判断；目录模式下可指定文件名过滤模式（默认 'M01'）。
+# 批量并发解压 xz 文件。source 既可以是含 xz 路径的列表文件，也可以是含 xz 文件的目录；目录模式下可指定文件名过滤模式（默认 M01）。
 #
-# Usage:
-#   ./extract_xz.sh <source>  <destination>  [name_filter]
+# 用法：
+#   ./extract_xz.sh <source> <destination> [name_filter]
 #
-# Examples:
-#   ./extract_xz.sh  ./files.txt          /path/to/output          # 文件列表 → 输出
-#   ./extract_xz.sh  /path/to/raw_xz/     /path/to/output          # 目录（默认按 'M01' 过滤）
-#   ./extract_xz.sh  /path/to/raw_xz/     /path/to/output  'all'   # 目录，不过滤
-#   ./extract_xz.sh  /path/to/raw_xz/     /path/to/output  'M02'   # 目录，按 'M02' 过滤
+# 示例：
+#   ./extract_xz.sh ./files.txt /path/to/output           # 文件列表 -> 输出
+#   ./extract_xz.sh /path/to/raw_xz/ /path/to/output      # 目录（默认按 M01 过滤）
+#   ./extract_xz.sh /path/to/raw_xz/ /path/to/output all  # 目录，不过滤
+#   ./extract_xz.sh /path/to/raw_xz/ /path/to/output M02  # 目录，按 M02 过滤
 #
-# 行为说明:
+# 行为说明：
 #   - 已存在、无 .temp/.partial 标记且大小正确的目标文件会被跳过
 #   - 存在 .temp/.partial 标记说明上次解压中途失败，会重新尝试
 #   - 解压先写入 .partial，大小校验通过后再原子替换正式文件
@@ -125,19 +124,17 @@ done
 
 mkdir -p "$destination_folder"
 
-# ─── 自动识别 source 类型 ───
+# 自动识别 source 类型
 if [ -d "$source_path" ]; then
   echo "[INFO] source is a directory; scanning for .xz files (filter: ${name_filter})"
-  xz_files=()
-  if [ "$name_filter" = "all" ] || [ -z "$name_filter" ]; then
-    while IFS= read -r -d '' xz_file; do
-      xz_files+=("$xz_file")
-    done < <(find "$source_path" -type f -name '*.xz' -print0 | sort -z)
-  else
-    while IFS= read -r -d '' xz_file; do
-      xz_files+=("$xz_file")
-    done < <(find "$source_path" -type f -name "*${name_filter}*.xz" -print0 | sort -z)
+  name_pattern="*${name_filter}*.xz"
+  if [ "$name_filter" = "all" ]; then
+    name_pattern='*.xz'
   fi
+  xz_files=()
+  while IFS= read -r -d '' xz_file; do
+    xz_files+=("$xz_file")
+  done < <(find "$source_path" -type f -name "$name_pattern" -print0 | sort -z)
 elif [ -f "$source_path" ]; then
   echo "[INFO] source is a list file; reading paths from ${source_path}"
   xz_files=()
@@ -180,7 +177,7 @@ done
 
 echo "[INFO] found $n_files xz file(s); dest=$destination_folder concurrency=$concurrent_tasks"
 
-# ─── 并发解压：单个任务结束后立刻补位，不等待整批完成 ───
+# 并发解压：单个任务结束后立刻补位，不等待整批完成
 export -f get_uncompressed_size extract_one
 export destination_folder
 if ! printf '%s\0' "${xz_files[@]}" \
