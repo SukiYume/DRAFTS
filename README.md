@@ -1,5 +1,11 @@
 <h1 align="center">DRAFTS</h1>
 
+<div align="center">
+
+中文 | [English](README.en.md)
+
+</div>
+
 <p align="center"><strong>从射电观测中搜索单脉冲，测量候选到达时间与色散量。</strong></p>
 
 <p align="center">
