@@ -1,107 +1,79 @@
-<h1 align="center">DRAFTS · Binary Classification</h1>
+<h1 align="center">DRAFTS · 候选二分类</h1>
+
+<p align="center"><strong>从消色散时频切片判断候选是否包含脉冲，并导出每个样本的正类概率。</strong></p>
 
 <p align="center">
-  <strong>候选 burst 二分类器训练、评估与可视化</strong><br>
-  基于单通道 ConvNeXt / SPPConvNeXt 对消色散时频 cutout 复核真假信号，支持多卡 DDP、AMP 与 EMA。
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Model ConvNeXt" src="https://img.shields.io/badge/Model-ConvNeXt-238636?style=flat-square">
+  <img alt="Training PyTorch" src="https://img.shields.io/badge/Training-PyTorch-ca4828?style=flat-square">
 </p>
 
-<p align="center">
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
-  <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-DDP%20%2B%20EMA-ee4c2c">
-  <a href="https://huggingface.co/TorchLight/DRAFTS"><img alt="Models" src="https://img.shields.io/badge/HuggingFace-Models-ffb000"></a>
-  <a href="../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
-</p>
-
-<p align="center">
-  <a href="#overview">Overview</a> ·
-  <a href="#workflow">Workflow</a> ·
-  <a href="#installation">Installation</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#configuration">Configuration</a>
-</p>
+<p align="center"><a href="#分类流程">分类流程</a> · <a href="#安装与数据">安装与数据</a> · <a href="#快速训练">快速训练</a> · <a href="#推理与输出">推理与输出</a> · <a href="#独立运行与同步">独立运行与同步</a></p>
 
 ---
 
-## Overview
+## 分类流程
 
-本目录实现 DRAFTS 搜索链路第二阶段的候选复核分类器，包含完整的数据读取、模型定义、多卡训练、全量推理与 Grad-CAM 诊断，可单独复制运行。默认部署模型为 `ConvNeXtNet`（`convnext_small`），也可通过 `SPPConvNeXt` 训练支持 128–512 可变尺寸输入的多尺度模型。
+`binary_data.py` 建立样本索引并按标签分层切分，`binary_train.py` 用训练集拟合分类器并在验证集上选择权重。`binary_infer.py` 对指定目录的全部去重样本进行推理。`visual_data.ipynb` 可用于检查预处理、正类概率与 Grad-CAM 热力图。
 
-| 文件 | 职责 |
-| --- | --- |
-| `binary_data.py` | 扫描正负样本 H5、按标签分层切分与训练集过采样、去基线归一化及训练增强（max-mixup、拼图、合成干扰、翻转旋转） |
-| `binary_model.py` | 定义单通道 `ConvNeXtNet` 与 `SPPConvNeXt`；与 `search_pipeline/binary_model.py`、`injection_benchmark/search_runtime/binary_model.py` 保持逐字同步 |
-| `binary_train.py` | 单卡或 `torchrun` 多卡 DDP 训练入口，支持 AMP、EMA、按步余弦调度、断点续训（`--resume`）与微调（`--finetune`） |
-| `binary_infer.py` | 按验证预处理对全量 catalog 推理，打印准确率并导出逐样本预测 CSV |
-| `train.sh` | 封装常用模型别名的单卡或多卡训练入口 |
-| `visual_data.ipynb` | 核对验证预处理流程、正负样本概率预测与正类 Grad-CAM 热力图 |
+## 安装与数据
 
-## Workflow
-
-```mermaid
-flowchart LR
-    A["True_*.h5 / False_*.h5"] --> B["binary_data.py<br/>Stratified Split + Oversample"]
-    B --> C["binary_train.py / train.sh<br/>ConvNeXt + EMA"]
-    C --> D["best_model_ema.pth"]
-    A --> E["binary_infer.py<br/>Validation Inference"]
-    D --> E
-    E --> F["binary_predictions.csv"]
-    D --> G["visual_data.ipynb<br/>Preprocess + Grad-CAM"]
-```
-
-## Installation
-
-在当前目录安装 Python 依赖（PyTorch 需先按目标 CUDA 版本安装）：
+在本目录使用 Python 3.11 和匹配 CUDA 的 PyTorch、torchvision。训练脚本使用 Bash。
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-## Quick start
+默认读取 `Data/` 下约定文件名的 H5。程序跳过缺失文件，按文件名和 `idx` 去重。训练时应为两类各准备足够的样本，以便分层切分。
 
-### 1. 数据准备
+| 类别 | 文件名 | 标签 |
+| --- | --- | --- |
+| 脉冲 | `True_FRB.h5`、`True_LPT.h5` | `1` |
+| 背景与干扰 | `False_FRB.h5`、`False_LPT.h5`、`False_FRB20240114A.h5` | `0` |
 
-默认从 `./Data/`（或 `--data-path` / `DATA_PATH` 指定目录）读取以下 H5 文件（缺失的文件会自动跳过，但目录内至少需存在一个）：`True_FRB.h5`、`True_LPT.h5`、`False_FRB.h5`、`False_LPT.h5`、`False_FRB20240114A.h5`。每个文件包含 `images`（`(N, 512, 512)` 消色散时频 cutout）、`labels`（`1` 正样本 / `0` 负样本）、`idx`、`names` 以及可选的 `sources`。切分先于过采样，训练集按新 `True_LPT` ×6、负样本 ×2、其余 ×1 重复，验证集不重复。
+每个文件提供 `images`、`labels`、`idx` 和 `names`，可选 `sources`。`images` 存储 512 × 512 时频切片，`idx` 指向文件内的图像行。训练集在切分后重复抽样，负样本重复 2 次，符合 `binary_data.py` 中名称与来源条件的 LPT 样本重复 6 次。验证集每个样本只计一次。
 
-### 2. 训练模型
+## 快速训练
 
-使用 `train.sh` 启动单卡或多卡训练（支持的模型别名：`tiny`、`small`、`base`、`large`、`spp-tiny`、`spp-small`）：
+`train.sh` 的前两个参数为可见 GPU 编号和模型别名。单卡直接调用 Python，多卡通过 `torch.distributed.run` 启动。以下示例分别使用单卡和双卡。
 
 ```bash
 bash train.sh "0" small
-DATA_PATH=/path/to/binary_h5 BATCH_SIZE=32 EPOCHS=50 ./train.sh "0,1,2,3" small
+DATA_PATH=./Data LOG_DIR=./logs/multi bash train.sh "0,1" spp-tiny
 ```
 
-也可直接调用 `binary_train.py` 精细控制参数：
-
-```bash
-python binary_train.py --data-path /path/to/binary_h5 --model-type ConvNeXtNet --model-name convnext_small --batch-size 32 --epochs 50 --log-dir /path/to/runs/binary-small
-```
-
-训练产物保存在 `--log-dir` 下，包括每轮原模型与 EMA 权重、`best_model.pth`、`best_model_ema.pth`、`last_checkpoint.pth` 与 `logs.json`。部署到 `search_pipeline/models/` 时通常使用 `best_model_ema.pth` 并命名为 `binary_best_model_conv_small_ema.pth`。
-
-### 3. 全量推理
-
-从 Hugging Face 下载预训练权重或使用自训 EMA 权重运行推理：
-
-```bash
-python binary_infer.py --weights /path/to/binary_best_model_conv_small_ema.pth --data-path /path/to/binary_h5 --model-type ConvNeXtNet --model-name convnext_small --output /path/to/binary_predictions.csv
-```
-
-## Configuration
-
-| 参数 | 默认值 | 说明 |
+| 模型别名 | 模型类型 | 训练输入 |
 | --- | --- | --- |
-| `--data-path` | `./Data` | 存放 `True_*.h5` 与 `False_*.h5` 的目录 |
-| `--model-type` | `ConvNeXtNet` | 分类器结构：`ConvNeXtNet` 或 `SPPConvNeXt` |
-| `--model-name` | `convnext_tiny` | Backbone：`convnext_tiny` / `convnext_small` / `convnext_base` / `convnext_large` |
-| `--fix-size` | `True` | `True` 固定 512×512 训练，`False` 按 128–512 随机多尺度缩放 |
-| `--batch-size` | `0` | `<=0` 时自动选值（DDP 每卡 16；单卡固定尺寸 64、多尺度 32） |
-| `--epochs` | `50` | 总训练轮数 |
-| `--lr` | `1e-4` | AdamW 峰值学习率 |
-| `--best-metric` | `f1` | 按 EMA 验证集挑选最优权重的指标：`f1` / `recall` / `acc` / `val_loss` |
-| `--resume` | `''` | 恢复完整训练断点（`last_checkpoint.pth`） |
-| `--finetune` | `''` | 仅加载权重做初始化，优化器与学习率调度从头开始 |
+| `tiny`、`small`、`base`、`large` | `ConvNeXtNet` | 固定 512 × 512 |
+| `spp-tiny`、`spp-small` | `SPPConvNeXt` | 128 至 512 的随机多尺度输入 |
+
+| 选项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `DATA_PATH`、`LOG_DIR` | 本目录的 `Data/` 和按模型命名的 `logs/` 子目录 | 数据与训练输出 |
+| `BATCH_SIZE`、`EPOCHS`、`NUM_WORKERS` | `32`、`50`、`16` | 每卡批量、训练轮数、每个训练进程的数据加载进程数。`BATCH_SIZE=0` 由训练入口选取批量 |
+| `MASTER_PORT` | 随机选取 29500–29999 | 单机多卡通信端口 |
+| `--train-ratio`、`--seed` | `0.8`、`42` | 训练比例和随机种子 |
+| `--best-metric` | `f1` | 用于选择最佳验证轮次的 EMA 指标 |
+
+脚本将第三个及后续参数传给 `binary_train.py`。默认加载 ImageNet 预训练权重，离线从头训练可追加 `--no-pretrained`。用 `--resume` 指定 `last_checkpoint.pth` 可恢复训练。
+
+## 推理与输出
+
+`small` 对应 `ConvNeXtNet` 和 `convnext_small`。直接调用 Python 推理时请显式指定骨干网络，默认值为 `convnext_tiny`。
+
+```bash
+python binary_infer.py --data-path ./Data \
+  --weights ./logs/logs_binary_convnext_small/best_model_ema.pth \
+  --model-type ConvNeXtNet --model-name convnext_small --output ./binary_predictions.csv
+```
+
+- 训练目录包含每轮模型和 EMA 权重、`best_model.pth`、`best_model_ema.pth`、`last_checkpoint.pth` 与 `logs.json`。
+- CSV 将 `h5_file`、`local_idx`、`name`、`source`、`sample_key` 与 `label`、`pred`、`prob_false`、`prob_true` 对齐。终端准确率覆盖此次读取的全部样本。评估泛化能力时，请指定独立测试集目录。
+
+## 独立运行与同步
+
+本目录提供 `binary_model.py`，与 `search_pipeline/` 和 `injection_benchmark/search_runtime/` 的同名副本逐字同步。两个搜索入口的默认分类权重文件名均为 `binary_best_model_conv_small_ema.pth`，对应 `small` 模型。
 
 ---
 
-<p align="center"><sub>DRAFTS Binary Classification · ConvNeXt burst candidate verification</sub></p>
+<p align="center"><sub>DRAFTS · 从候选时频图到分类概率</sub></p>

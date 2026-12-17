@@ -251,7 +251,7 @@ void make_coarse_time(const unsigned short* raw_data, float* coarse_time,
 }
 """, 'make_coarse_time')
 
-# 以下 RFI 掩码在 d-center-binary-core.py、d-dm-time.py、dm_time_core.py 中逐字相同，修改时三处同步。
+# 以下 RFI 掩码在 d-center-binary-core.py、d-dm-time.py、dataset_generation/d-center-binary-core.py 中逐字相同，修改时三处同步。
 # 逐通道累加 d² / (1 + d²)，d 为归一化强度与 1 的差，单点贡献上限固定为 1
 BOUNDED_VAR_SUM = cp.ReductionKernel('T x', 'float64 out', '(((double)x - 1.0) * ((double)x - 1.0)) / (1.0 + ((double)x - 1.0) * ((double)x - 1.0))', 'a + b', 'out = a', '0', 'bounded_var_sum')
 

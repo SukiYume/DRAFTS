@@ -1,125 +1,94 @@
-<h1 align="center">DRAFTS · Anomaly Detection</h1>
+<h1 align="center">DRAFTS · 时频异常检测</h1>
+
+<p align="center"><strong>用自编码器对多尺度时频切片评分，定位值得复核的观测片段。</strong></p>
 
 <p align="center">
-  <strong>基于 AE/VAE 重建误差与时间预测一致性的射电时频图异常检测</strong><br>
-  支持 ConvNeXt-Tiny 与 ResNet18 编码器、门控跳连解码器、多卡 DDP 训练与潜空间可视化。
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Model AE + VAE" src="https://img.shields.io/badge/Model-AE%20%2B%20VAE-238636?style=flat-square">
+  <img alt="Input HDF5" src="https://img.shields.io/badge/Input-HDF5-555555?style=flat-square">
 </p>
 
-<p align="center">
-  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab">
-  <img alt="PyTorch 2.3+" src="https://img.shields.io/badge/PyTorch-2.3%2B-ee4c2c">
-  <a href="../LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-blue"></a>
-</p>
-
-<p align="center">
-  <a href="#overview">Overview</a> ·
-  <a href="#workflow">Workflow</a> ·
-  <a href="#installation">Installation</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#configuration">Configuration</a>
-</p>
+<p align="center"><a href="#分析流程">分析流程</a> · <a href="#安装与数据">安装与数据</a> · <a href="#快速训练">快速训练</a> · <a href="#推理与阈值">推理与阈值</a> · <a href="#潜空间与依赖">潜空间与依赖</a></p>
 
 ---
 
-## Overview
+## 分析流程
 
-本目录实现面向射电时频动态谱的无监督异常检测流水线，可独立复制部署。模型接收 `(512, 512)` 归一化时频切片，支持单切片重建与用前一切片预测当前切片（`--pred`）两种模式；异常分数由逐像素 SmoothL1 误差的均值与 99% 分位数较大值构成，VAE 模式再叠加 `beta * mean(KL)`。
+`prepare_data.py` 从 FITS 生成归一化时频图，`train_ddp.py` 训练自编码器（AE）或变分自编码器（VAE）。`run_inference.py` 按重建误差和可选的 KL 项为切片打分，`extract_latents.py` 展示 VAE 的潜空间分布。
 
-| 文件 | 职责 |
-| --- | --- |
-| `prepare_data.py` | 递归读取 PSRFITS，完成偏振合并、512 频段平均、多倍率时间下采样与 1%–99% 分位归一化，原子写入 HDF5 |
-| `dataset_h5.py` | 提供单切片数据集 `H5RadioDataset`、严格连续切片对 `H5PairDataset` 与二维数据增强 |
-| `models.py` | 定义 ConvNeXt/ResNet18 编码器、门控跳连解码器、AE/VAE 模型、训练损失、异常分数与权重加载 |
-| `train_ddp.py` | 支持单卡与 `torchrun` 多卡 DDP 训练，按源 FITS 路径分组划分训练与验证集 |
-| `run_inference.py` | 支持 HDF5 或 FITS 直接推理、统计或固定阈值异常筛选、结果导出与 Top-N 可视化 |
-| `extract_latents.py` | 单次前向导出 VAE 池化潜变量均值与异常分数，并生成 UMAP/t-SNE 二维图 |
-| `train.sh` | 集中配置的训练启动脚本，按 `CUDA_VISIBLE_DEVICES` 自动选择 `python` 或 `torchrun` |
+默认训练任务为单片重建。启用 `--pred` 时，输入为前一张切片，目标为当前切片。训练与推理需要使用相同的模型类型、编码器和任务模式。
 
-## Workflow
+## 安装与数据
 
-```mermaid
-flowchart LR
-    A["PSRFITS Observations"] --> B["prepare_data.py<br/>512x512 HDF5 Slices"]
-    B --> C["train_ddp.py / train.sh<br/>AE or beta-VAE"]
-    C --> D["best_loss_model.pth"]
-    B --> E["run_inference.py<br/>Scores + Threshold"]
-    D --> E
-    E --> F["results.npz / anomalies.txt / Plots"]
-    D --> G["extract_latents.py<br/>UMAP / t-SNE"]
-    B --> G
-```
-
-## Installation
-
-需要 Python 3.10+ 与 PyTorch 2.3+，在当前目录安装依赖：
+在本目录使用 Python 3.11、PyTorch 2.3 及以上版本。GPU 训练需要与 CUDA 匹配的 PyTorch 和 torchvision。
 
 ```bash
 python -m pip install -r requirements.txt
+python prepare_data.py /path/to/observations --output ./train.h5 \
+  --down_times 8 16 32 64 128 256 --num_workers 4
 ```
 
-`fitsio` 用于快速读取 PSRFITS；不可用时 `prepare_data.py` 会自动回退到 `astropy.io.fits`。离线训练请传入 `--no_pretrained` 跳过 ImageNet 预训练权重下载。
+输入接受单个 FITS、目录或通配符。目录扫描会递归查找 `.fit` 与 `.fits`。频率通道数须为 512 的整数倍，每张切片使用 `512 × 时间倍率` 个原始采样点。每个文件只取完整切片。
 
-## Quick start
+| H5 数据集 | 形状与类型 | 内容 |
+| --- | --- | --- |
+| `images` | `(N, 512, 512)`，`float32` | 时间 × 频率，gzip 压缩级别 4 |
+| `names` | `(N, 1)`，UTF-8 | 源文件路径 |
+| `down_time` | `(N, 1)`，`int32` | 时间下采样倍率 |
+| `slice_idx` | `(N, 1)`，`int32` | 源文件内对应倍率的切片编号 |
 
-### 1. 准备 HDF5 切片
+## 快速训练
 
-输入支持单个 FITS 文件、目录（递归扫描 `.fit`/`.fits`）或通配符：
+`train.sh` 按可见 GPU 数量选择单进程或 `torchrun`。下例显式选择单卡，训练 ConvNeXt VAE。
 
 ```bash
-python prepare_data.py /path/to/observation_a /path/to/observation_b --output /path/to/train.h5 --down_times 8 16 32 64 128 256 --num_workers 8
+CUDA_VISIBLE_DEVICES=0 H5_PATH=./train.h5 OUTPUT_DIR=./outputs bash train.sh
 ```
 
-生成的 HDF5 包含四个对齐数据集：`images`（`(N, 512, 512)`，`float32`，轴顺序 `(time, frequency)`）、`names`（`(N, 1)`，UTF-8 源路径）、`down_time`（`(N, 1)`，`int32`）和 `slice_idx`（`(N, 1)`，`int32`）。
+| 脚本设置 | 默认值 | 配置方式 |
+| --- | --- | --- |
+| `H5_PATH`、`OUTPUT_DIR` | 本目录的 `train.h5`、`outputs/` | 环境变量 |
+| `CUDA_VISIBLE_DEVICES` | `0,1,2,3` | 环境变量，值为逗号分隔的 GPU 编号 |
+| `MODEL`、`ENCODER` | `vae`、`convnext` | 脚本顶部，模型还可选 `ae`，编码器还可选 `resnet18` |
+| `EPOCHS`、`BATCH_SIZE`、`LEARNING_RATE` | `50`、`32`、`1e-4` | 脚本顶部，批量按每个进程计算 |
+| `LATENT_DIM`、`KL_WEIGHT`、`KL_WARMUP_EPOCHS` | `128`、`0.05`、`5` | VAE 潜变量维数、KL 权重和预热轮数 |
 
-### 2. 训练模型
-
-单卡 AE 训练：
+脚本启用数据增强，关闭预训练与相邻切片预测。直接使用 Python 入口可单独配置训练参数。以下示例训练 AE。
 
 ```bash
-python train_ddp.py --h5_path /path/to/train.h5 --model ae --encoder convnext --epochs 50 --batch_size 32 --augment
+CUDA_VISIBLE_DEVICES=0 python train_ddp.py --h5_path ./train.h5 \
+  --model ae --encoder convnext --no_pretrained --augment --output_dir ./ae_runs
 ```
 
-多卡 VAE 训练（相邻切片预测模式增加 `--pred`）：
+每次训练在输出根目录内创建带时间戳的子目录，保存 `Epoch*.pth`、`best_loss_model.pth`、`last_checkpoint.pth` 和 `logs.npy`。
+
+## 推理与阈值
+
+以下示例使用 `train.sh` 训练的 VAE。将 `WEIGHTS` 和 `TEST_H5` 设为实际路径。推理入口默认使用 AE，VAE 需要显式传入 `--model vae`。
 
 ```bash
-torchrun --standalone --nproc_per_node=8 train_ddp.py --h5_path /path/to/train.h5 --model vae --encoder convnext --latent_dim 128 --kl_weight 0.1 --kl_warmup_epochs 10 --epochs 50 --batch_size 32 --augment
+WEIGHTS=/path/to/run/best_loss_model.pth
+TEST_H5=/path/to/test.h5
+python run_inference.py --h5_path "$TEST_H5" --model_path "$WEIGHTS" \
+  --model vae --encoder convnext --latent_dim 128 --kl_weight 0.05 \
+  --plot_anomalies --top_n 20
 ```
 
-`train.sh` 默认使用 ConvNeXt VAE 和 4 张卡。单卡运行 `CUDA_VISIBLE_DEVICES=0 H5_PATH=/path/to/train.h5 bash train.sh`。每次训练在 `output_dir/YYYYMMDD_HHMMSS_ffffff/` 下保存 `Epoch*.pth`、`best_loss_model.pth`、`last_checkpoint.pth` 与 `logs.npy`。
+也可用 `--fits_dir` 代替 `--h5_path`，由推理程序在结果目录生成 `input_data.h5`。重建分数取逐像素 Smooth L1 误差均值与第 99 百分位数中的较大值。VAE 另加权重乘以平均 KL 散度。
 
-### 3. 异常推理
+默认 `--threshold_method 3sigma` 使用当前数据的均值加三倍标准差，也可选 `iqr`、`percentile`，或用 `--threshold` 指定固定阈值。`inference_results/` 下的时间戳目录包含 `results.npz`、`score_distribution.png` 和 `anomalies.txt`。开启绘图后，排名靠前的切片保存在 `anomaly_images/`。异常分数用于安排人工复核顺序。
 
-对已有 HDF5 推理并绘制 Top-20 异常切片（也可改用 `--fits_dir /path/to/fits` 直接从原始观测推理）：
+## 潜空间与依赖
+
+用相同的 VAE 权重和测试集提取潜变量。`--method` 支持 `umap` 和 `tsne`。
 
 ```bash
-python run_inference.py --h5_path /path/to/test.h5 --model_path /path/to/best_loss_model.pth --model vae --encoder convnext --latent_dim 128 --kl_weight 0.1 --plot_anomalies
+python extract_latents.py --h5_path "$TEST_H5" --model_path "$WEIGHTS" \
+  --encoder convnext --latent_dim 128 --kl_weight 0.05 --method umap --output_dir ./latents
 ```
 
-推理输出到 `output_dir/YYYYMMDD_HHMMSS_ffffff/`，包含 `results.npz`、`score_distribution.png`、`anomalies.txt` 与可选的 `anomaly_images/`。`3sigma`、`iqr`、`percentile` 阈值均从当前批次估计，跨观测比较请先在正常校准集确定数值并用 `--threshold VALUE` 固定。
-
-### 4. 潜空间可视化
-
-```bash
-python extract_latents.py --h5_path /path/to/test.h5 --model_path /path/to/best_loss_model.pth --encoder convnext --latent_dim 128 --kl_weight 0.1 --method umap --output_dir /path/to/latents
-```
-
-输出 `latents.npz`、`embedding_<method>.npz` 与 `latent_space_<method>.png`，降维至少需要 3 个样本。
-
-## Configuration
-
-| 参数 | 默认值 | 适用脚本 | 说明 |
-| --- | --- | --- | --- |
-| `--down_times` | `8 16 32 64 128 256`（预处理）；`None`（训练/推理全量） | `prepare_data.py` / `train_ddp.py` / `run_inference.py` | 时间下采样倍率列表 |
-| `--model` | `ae` | `train_ddp.py` / `run_inference.py` | 模型类型：`ae` 或 `vae` |
-| `--encoder` | `convnext` | 全部模型入口 | 编码器：`convnext` 或 `resnet18` |
-| `--pred` | `False` | `train_ddp.py` / `run_inference.py` | 用同一 FITS 同倍率的连续前一切片预测当前切片 |
-| `--latent_dim` | `128` | 全部模型入口 | VAE 空间潜变量通道数 |
-| `--kl_weight` | `0.1` | 全部模型入口 | VAE 损失与异常分数中的 KL 权重 `beta` |
-| `--kl_warmup_epochs` | `10` | `train_ddp.py` | KL 权重从 0 线性预热到 `--kl_weight` 的轮数 |
-| `--val_ratio` | `0.1` | `train_ddp.py` | 按源文件分组划分验证集的比例（`[0, 1)`） |
-| `--threshold_method` | `3sigma` | `run_inference.py` | 自适应阈值方法：`3sigma`、`iqr` 或 `percentile` |
-| `--threshold` | `None` | `run_inference.py` | 固定异常判定阈值，设置后覆盖 `--threshold_method` |
+输出为 `latents.npz`、`embedding_umap.npz` 与 `latent_space_umap.png`。本目录的 `dataset_h5.py` 和 `models.py` 分别提供数据加载与模型定义，无需同步其他模块的搜索核或分类权重。
 
 ---
 
-<p align="center"><sub>DRAFTS Anomaly Detection · Unsupervised radio dynamic-spectrum anomaly discovery</sub></p>
+<p align="center"><sub>DRAFTS · 从观测切片追溯异常分数</sub></p>
