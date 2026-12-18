@@ -64,7 +64,12 @@ EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
 def organize_file_lists(data_path, beam_filter=None):
 
     path     = Path(data_path)
-    all_fits = sorted(item.name for item in path.iterdir() if item.is_file() and item.suffix == '.fits' and not item.name.startswith('.') and not any(tag in item.name for tag in EXCLUDED_NAME_TAGS))
+    all_fits = sorted(
+        item.name for item in path.iterdir()
+        if item.is_file() and item.suffix == '.fits'
+        and not item.name.startswith('.')
+        and not any(tag in item.name for tag in EXCLUDED_NAME_TAGS)
+    )
     if not all_fits:
         subdirs = sorted(item for item in path.iterdir() if item.is_dir())
         return [task for subdir in subdirs for task in organize_file_lists(subdir, beam_filter)]
@@ -92,7 +97,13 @@ def organize_file_lists_from_roots(data_paths, beam_filter=None):
     tasks = []
     for data_path in data_paths:
         root   = Path(data_path).name
-        tasks += [(identifier if root in (info['source'], info['date']) else f'{root}_{identifier}', files, {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)}) for identifier, files, info in organize_file_lists(data_path, beam_filter)]
+        tasks += [
+            (
+                identifier if root in (info['source'], info['date']) else f'{root}_{identifier}',
+                files, {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)},
+            )
+            for identifier, files, info in organize_file_lists(data_path, beam_filter)
+        ]
 
     return tasks
 
@@ -210,7 +221,14 @@ def load_fits_file(host_data, reverse, out=None):
 
     raw, layout = host_data
     out         = cp.empty((layout['samples'], layout['nchan']), dtype=cp.uint16) if out is None else out
-    UNPACK_KERNEL(((out.size + 255) // 256,), (256,), (cp.asarray(raw), out, np.int64(out.size), np.int64(raw.shape[1]), np.int32(layout['nsblk']), np.int32(layout['npol']), np.int32(layout['nchan']), np.int32(layout['nbits']), np.int32(layout['pol_count']), np.int32(reverse)))
+    UNPACK_KERNEL(
+        ((out.size + 255) // 256,), (256,),
+        (
+            cp.asarray(raw), out, np.int64(out.size), np.int64(raw.shape[1]),
+            np.int32(layout['nsblk']), np.int32(layout['npol']), np.int32(layout['nchan']), np.int32(layout['nbits']),
+            np.int32(layout['pol_count']), np.int32(reverse),
+        ),
+    )
 
     return out
 
@@ -253,7 +271,11 @@ void make_coarse_time(const unsigned short* raw_data, float* coarse_time,
 
 # 以下 RFI 掩码在 d-center-binary-core.py、d-dm-time.py、dataset_generation/d-center-binary-core.py 中逐字相同，修改时三处同步。
 # 逐通道累加 d² / (1 + d²)，d 为归一化强度与 1 的差，单点贡献上限固定为 1
-BOUNDED_VAR_SUM = cp.ReductionKernel('T x', 'float64 out', '(((double)x - 1.0) * ((double)x - 1.0)) / (1.0 + ((double)x - 1.0) * ((double)x - 1.0))', 'a + b', 'out = a', '0', 'bounded_var_sum')
+BOUNDED_VAR_SUM = cp.ReductionKernel(
+    'T x', 'float64 out',
+    '(((double)x - 1.0) * ((double)x - 1.0)) / (1.0 + ((double)x - 1.0) * ((double)x - 1.0))',
+    'a + b', 'out = a', '0', 'bounded_var_sum',
+)
 
 
 # 掩码滑动中位数：在半宽 half_win 的反射窗口内求有效元素中位数，用 +inf 占位排序避免 nanmedian 逐行循环；有效点数不足 5 时回退到全局干净中位数
@@ -504,7 +526,11 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
 
     # 4. 逐个输入块：读取 -> 消色散 -> 下采样 -> 分类 -> 保存；CuPy 共用 PyTorch 当前的 CUDA 设备与 stream，保证执行顺序
     file_cache, prefetch_futures, prefetch_next = {}, {}, 0
-    with ThreadPoolExecutor(max_workers=max(1, config.fits_prefetch_workers)) as prefetcher, cp.cuda.Device(torch.cuda.current_device()), cp.cuda.ExternalStream(torch.cuda.current_stream().cuda_stream):
+    with (
+        ThreadPoolExecutor(max_workers=max(1, config.fits_prefetch_workers)) as prefetcher,
+        cp.cuda.Device(torch.cuda.current_device()),
+        cp.cuda.ExternalStream(torch.cuda.current_stream().cuda_stream),
+    ):
         shifts_gpu = cp.asarray(shifts)
         i          = 0
         while i < search_limit:
@@ -558,14 +584,24 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
                 valid_bins      = max(1, offset // rfi_down_time_rate)
                 valid_gpu       = cp.arange(rfi_time_bins) < valid_bins
                 coarse_time_gpu = cp.empty((rfi_time_bins, 512), dtype=cp.float32)
-                COARSE_TIME_KERNEL(((rfi_time_bins * 512 + 255) // 256,), (256,), (raw_data, coarse_time_gpu, rfi_time_bins, needed_samples, nchan, rfi_down_time_rate, down_freq_rate))
+                COARSE_TIME_KERNEL(
+                    ((rfi_time_bins * 512 + 255) // 256,), (256,),
+                    (
+                        raw_data, coarse_time_gpu,
+                        rfi_time_bins, needed_samples, nchan,
+                        rfi_down_time_rate, down_freq_rate,
+                    ),
+                )
                 coarse_time_gpu  = coarse_time_gpu[valid_gpu]
                 coarse_mean_gpu  = coarse_time_gpu.mean(axis=0)
                 coarse_time_gpu += pol_count
                 coarse_time_gpu /= coarse_mean_gpu + pol_count
                 bad_channel_gpu  = bad_channel_mask_gpu(coarse_time_gpu, coarse_mean_gpu, config.rfi_channel_sigma, config.rfi_channel_max_time_bins)
                 if config.rfi_zero_dm_filter:
-                    bad_time_gpu  = zero_dm_time_mask_gpu(coarse_time_gpu, bad_channel_gpu, coarse_freq, time_reso * rfi_down_time_rate, config.rfi_zero_dm_sigma, valid_gpu)
+                    bad_time_gpu  = zero_dm_time_mask_gpu(
+                        coarse_time_gpu, bad_channel_gpu, coarse_freq,
+                        time_reso * rfi_down_time_rate, config.rfi_zero_dm_sigma, valid_gpu,
+                    )
                     clean_bins    = cp.flatnonzero(valid_gpu & ~bad_time_gpu).astype(cp.int32)
                     fill_rows_gpu = (clean_bins[:, None] * rfi_down_time_rate + cp.arange(rfi_down_time_rate, dtype=cp.int32)).ravel()
                     fill_rows_gpu = fill_rows_gpu[fill_rows_gpu < offset]
@@ -573,7 +609,16 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
                 del coarse_time_gpu, coarse_mean_gpu, valid_gpu
 
             common_gpu = cp.empty((target_samples // common_rate, 512), dtype=cp.float32)
-            DEDISPERSE_KERNEL(((common_gpu.size + 255) // 256,), (256,), (raw_data, shifts_gpu, common_gpu, bad_channel_gpu, bad_time_gpu, fill_rows_gpu, np.int32(fill_rows_gpu.size), np.uint64(i), np.int32(config.rfi_filter), np.int32(rfi_down_time_rate), np.int64(common_gpu.shape[0]), np.int32(nchan), np.int32(down_freq_rate), np.int32(common_rate), np.int32(pol_count)))
+            DEDISPERSE_KERNEL(
+                ((common_gpu.size + 255) // 256,), (256,),
+                (
+                    raw_data, shifts_gpu, common_gpu,
+                    bad_channel_gpu, bad_time_gpu, fill_rows_gpu, np.int32(fill_rows_gpu.size),
+                    np.uint64(i), np.int32(config.rfi_filter), np.int32(rfi_down_time_rate),
+                    np.int64(common_gpu.shape[0]), np.int32(nchan),
+                    np.int32(down_freq_rate), np.int32(common_rate), np.int32(pol_count),
+                ),
+            )
             common_data = torch.from_dlpack(common_gpu)
             del raw_data, bad_channel_gpu, bad_time_gpu, fill_rows_gpu  # 同一 CUDA stream 顺序执行，消色散后即可释放输入缓冲
             # CuPy 和 PyTorch 各自维护内存池；归还闲置的原始数据缓冲，留给模型及同卡进程
@@ -607,7 +652,10 @@ def process_fits_list(fits_list, model, config, save_path, n_search_files=None, 
                             if (block * 512 + peak_idx) * rate >= real_samples: continue
                             detected_blocks.append(block)
                             detected_scores.append(scores[hit].item())
-                            save_output(candidate, peak_idx, file_start_seconds + block * 512 * image_reso, image_reso, os.path.join(save_path, f'{rate:04d}', f'{filename}-{block:04d}'), freq)
+                            save_output(
+                                candidate, peak_idx, file_start_seconds + block * 512 * image_reso, image_reso,
+                                os.path.join(save_path, f'{rate:04d}', f'{filename}-{block:04d}'), freq,
+                            )
 
                 print(f'{rate:04d} Detected blocks: {detected_blocks} Score: {detected_scores}')
                 del images, batch  # batch 是 images 的视图，两者都释放后显存才能归还
@@ -647,7 +695,10 @@ if __name__ == '__main__':
     if data_path is not None:
         data_paths = [data_path]
     elif data_paths_file is not None:
-        data_paths = [line.strip() for line in Path(data_paths_file).read_text(encoding='utf-8').splitlines() if line.strip() and not line.lstrip().startswith('#')]
+        data_paths = [
+            line.strip() for line in Path(data_paths_file).read_text(encoding='utf-8').splitlines()
+            if line.strip() and not line.lstrip().startswith('#')
+        ]
         if not data_paths: raise ValueError(f'{data_paths_file} 中没有观测路径')
 
     # 2. 收集并分配任务；当前 section 为空时直接结束
@@ -671,7 +722,10 @@ if __name__ == '__main__':
         source_name = output_source or info['source']
         save_path   = (save_root if save_root.name == source_name else save_root / source_name) / 'CalData' / info['date'] / info['beam']
         try:
-            process_fits_list(fits_list, model, config, save_path, n_search_files=info.get('n_search_files'), reference_file_leng=info.get('reference_file_leng'))
+            process_fits_list(
+                fits_list, model, config, save_path,
+                n_search_files=info.get('n_search_files'), reference_file_leng=info.get('reference_file_leng'),
+            )
             print(f'Successfully processed {identifier}')
         except Exception as exc:  # 单个任务失败不中断其余任务；失败原因已随 traceback 打印
             print(f'Error processing {identifier}: {exc}')

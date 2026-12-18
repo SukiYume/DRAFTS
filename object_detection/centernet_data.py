@@ -192,7 +192,10 @@ def get_train_val(data_folder, train_ratio=0.8, seed=42, dataset_weights='', epo
     print(f'[Data] Train box-count before->after: [{box_count_summary(train_base)}] -> [{box_count_summary(train_df)}]')
     print(f"[Data] Train small-box frames before->after: {int(has_small.sum())} -> {int((train_df['min_box_size'] < SMALL_BOX_SIZE_THR).sum())}")
     print(f"[Data] Scene groups: train={train_base['split_group'].nunique()} | val={val_df['split_group'].nunique()}")
-    print(f'[Data] Train: {len(train_df)} ({train_pos} pos / {len(train_df) - train_pos} neg) | Val: {len(val_df)} ({val_pos} pos / {len(val_df) - val_pos} neg)')
+    print(
+        f'[Data] Train: {len(train_df)} ({train_pos} pos / {len(train_df) - train_pos} neg) | '
+        f'Val: {len(val_df)} ({val_pos} pos / {len(val_df) - val_pos} neg)'
+    )
 
     return train_df, val_df
 
@@ -218,7 +221,11 @@ class H5CenterNetDataset(torch.utils.data.Dataset):
         self.boxes       = self.dataframe['bboxes'].tolist()
 
         geometric = [
-            A.Affine(scale={'x': (0.55, 1.8), 'y': (0.55, 1.8)}, translate_percent={'x': (-0.06, 0.06), 'y': (-0.06, 0.06)}, rotate=(-12, 12), keep_ratio=False, p=0.7),
+            A.Affine(
+                scale={'x': (0.55, 1.8), 'y': (0.55, 1.8)},
+                translate_percent={'x': (-0.06, 0.06), 'y': (-0.06, 0.06)},
+                rotate=(-12, 12), keep_ratio=False, p=0.7,
+            ),
             A.HorizontalFlip(p=0.25),
             A.VerticalFlip(p=0.25),
             A.Resize(height=self.imgsz, width=self.imgsz, p=1.0),

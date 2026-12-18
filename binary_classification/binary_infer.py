@@ -38,7 +38,10 @@ def infer(args):
 
     # 2. 按验证预处理逐批推理
     catalog = build_catalog(args.data_path)
-    loader  = DataLoader(BurstDataset(catalog, val=True), batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=torch.cuda.is_available(), persistent_workers=args.num_workers > 0)
+    loader  = DataLoader(
+        BurstDataset(catalog, val=True), batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=torch.cuda.is_available(), persistent_workers=args.num_workers > 0,
+    )
     rows    = []
     with torch.no_grad():
         for inputs, labels in tqdm(loader, dynamic_ncols=True, ascii=True, desc='Infer'):

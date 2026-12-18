@@ -45,7 +45,10 @@ if __name__ == '__main__':
     search                 = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = search
     spec.loader.exec_module(search)
-    missing_api = [name for name in ('ProcessConfig', 'load_binary_classifier', 'organize_file_lists_from_roots', 'distribute_file_lists', 'process_fits_list') if not hasattr(search, name)]
+    missing_api = [
+        name for name in ('ProcessConfig', 'load_binary_classifier', 'organize_file_lists_from_roots', 'distribute_file_lists', 'process_fits_list')
+        if not hasattr(search, name)
+    ]
     if missing_api:
         raise AttributeError(f"{args.search_script} does not provide: {', '.join(missing_api)}")
 
@@ -65,7 +68,12 @@ if __name__ == '__main__':
     # 5. 搜索
     identifier, fits_list, info = tasks[0]
     output                      = args.output_root.resolve() / 'CalData' / info['date'] / info['beam']
-    print(f'[Run] identifier={identifier} section={args.section}/{args.section_num} files={len(fits_list)} dm={args.dm:g} rates={downsample_rates.tolist()} output={output}', flush=True)
+    print(
+        f'[Run] identifier={identifier} section={args.section}/{args.section_num} files={len(fits_list)} '
+        f'dm={args.dm:g} rates={downsample_rates.tolist()} '
+        f'output={output}',
+        flush=True,
+    )
     search.process_fits_list(fits_list, model, config, output, n_search_files=info.get('n_search_files'), reference_file_leng=info.get('reference_file_leng'))
     print(f'Successfully processed {identifier}', flush=True)
 

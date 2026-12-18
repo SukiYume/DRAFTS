@@ -24,7 +24,10 @@ def apply_thread_limits(env, threads):
 
     if threads < 1: raise SystemExit(f'--cpu-threads-per-process 必须 >= 1，当前 {threads}')
     value = str(threads)
-    for key in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'BLIS_NUM_THREADS', 'TORCH_NUM_THREADS'):
+    for key in (
+        'OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+        'NUMEXPR_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'BLIS_NUM_THREADS', 'TORCH_NUM_THREADS',
+    ):
         env[key] = value
     env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
 

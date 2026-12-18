@@ -84,7 +84,11 @@ def build_indices(h5_path, down_times=None, val_ratio=0.1, seed=42):
     with h5py.File(h5_path, 'r') as h5:
         sample_count = h5['images'].shape[0]
         names_raw    = np.asarray(h5['names'][:]).reshape(-1)
-        indices      = np.arange(sample_count, dtype=np.int64) if down_times is None else np.flatnonzero(np.isin(np.asarray(h5['down_time'][:]).reshape(-1), down_times))
+        indices      = (
+            np.arange(sample_count, dtype=np.int64)
+            if down_times is None
+            else np.flatnonzero(np.isin(np.asarray(h5['down_time'][:]).reshape(-1), down_times))
+        )
 
     if indices.size == 0: raise ValueError('按 down_times 过滤后没有样本')
     names = decode_names(names_raw)
@@ -140,14 +144,20 @@ def train(args):
         train_source                      = H5PairDataset(args.h5_path, down_time_list=args.down_times, transform=train_transform)
         train_indices, validation_indices = split_by_source(train_source.source_names, args.val_ratio, args.seed)
         train_dataset                     = torch.utils.data.Subset(train_source, train_indices)
-        validation_dataset                = torch.utils.data.Subset(H5PairDataset(args.h5_path, down_time_list=args.down_times, transform=None), validation_indices) if validation_indices.size else None
+        validation_dataset                = torch.utils.data.Subset(
+            H5PairDataset(args.h5_path, down_time_list=args.down_times, transform=None),
+            validation_indices,
+        ) if validation_indices.size else None
     else:
         train_indices, validation_indices = build_indices(args.h5_path, args.down_times, args.val_ratio, args.seed)
         train_dataset                     = H5RadioDataset(args.h5_path, indices=train_indices, transform=train_transform)
         validation_dataset                = H5RadioDataset(args.h5_path, indices=validation_indices) if validation_indices.size else None
 
     train_sampler      = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
-    validation_sampler = DistributedSampler(validation_dataset, num_replicas=world_size, rank=rank, shuffle=False) if validation_dataset is not None and world_size > 1 else None
+    validation_sampler = DistributedSampler(
+        validation_dataset,
+        num_replicas=world_size, rank=rank, shuffle=False,
+    ) if validation_dataset is not None and world_size > 1 else None
     loader_options     = {
         'batch_size'         : args.batch_size,
         'num_workers'        : args.num_workers,
@@ -157,7 +167,10 @@ def train(args):
     if args.num_workers > 0: loader_options['prefetch_factor'] = 2
 
     train_loader      = DataLoader(train_dataset, shuffle=train_sampler is None, sampler=train_sampler, drop_last=False, **loader_options)
-    validation_loader = DataLoader(validation_dataset, shuffle=False, sampler=validation_sampler, drop_last=False, **loader_options) if validation_dataset is not None else None
+    validation_loader = DataLoader(
+        validation_dataset, shuffle=False, sampler=validation_sampler,
+        drop_last=False, **loader_options,
+    ) if validation_dataset is not None else None
 
     # 4. 构建模型、优化器与学习率调度器
     if use_vae:

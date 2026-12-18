@@ -52,7 +52,11 @@ def maximum_cardinality_min_cost_matching(n_left, n_right, edges):
         right_ids       = sorted(component_right)
         left_pos        = {vertex: index for index, vertex in enumerate(left_ids)}
         right_pos       = {vertex: index for index, vertex in enumerate(right_ids)}
-        component_costs = [edge_cost[(left, right)] for left in left_ids for right in left_to_right.get(left, ()) if right in component_right and (left, right) in edge_cost]
+        component_costs = [
+            edge_cost[(left, right)]
+            for left in left_ids for right in left_to_right.get(left, ())
+            if right in component_right and (left, right) in edge_cost
+        ]
 
         minimum         = min(component_costs)
         shift           = -minimum if minimum < 0 else 0.0

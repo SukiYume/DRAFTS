@@ -121,7 +121,10 @@ def matched_snr(profile, series):
     if not positive: return 0.0
     floor         = min(positive)
 
-    return max(float((signal[min(w, len(profile)):] - signal[:len(signal) - min(w, len(profile))]).max()) / max(sigma, floor) for w, sigma in zip(widths, sigmas))
+    return max(
+        float((signal[min(w, len(profile)):] - signal[:len(signal) - min(w, len(profile))]).max()) / max(sigma, floor)
+        for w, sigma in zip(widths, sigmas)
+    )
 
 
 # 递归扫描多个背景根目录中的连续 M01 8-bit AA/BB 观测并校验连续性
@@ -147,7 +150,11 @@ def discover_backgrounds(roots, segment_files):
         for path in paths[SKIPPED_FILES:-SKIPPED_FILES]:
             with fits.open(path, memmap=True) as hdus:
                 primary, sub = hdus[0].header, hdus[1].header
-                current      = dict(nchan=int(sub['NCHAN']), npol=int(sub['NPOL']), nbits=int(sub['NBITS']), nsblk=int(sub['NSBLK']), naxis2=int(sub['NAXIS2']), time_reso_seconds=float(sub['TBIN']), obsfreq_mhz=float(primary['OBSFREQ']), obsbw_mhz=float(primary['OBSBW']))
+                current      = dict(
+                    nchan=int(sub['NCHAN']), npol=int(sub['NPOL']), nbits=int(sub['NBITS']),
+                    nsblk=int(sub['NSBLK']), naxis2=int(sub['NAXIS2']), time_reso_seconds=float(sub['TBIN']),
+                    obsfreq_mhz=float(primary['OBSFREQ']), obsbw_mhz=float(primary['OBSBW']),
+                )
                 if meta is not None and meta != current: raise ValueError(f'同一观测内头信息不一致：{path}')
                 if str(sub.get('POL_TYPE', '')).strip().upper().startswith('IQUV'): raise ValueError(f'需要 AA/BB 偏振，当前为 Stokes：{path}')
                 meta         = current
@@ -159,15 +166,22 @@ def discover_backgrounds(roots, segment_files):
                     first, last = (float(read_cell(raw, start, width, fields['OFFS_SUB'], row)[0]) for row in (0, rows - 1))
                     duration    = meta['nsblk'] * meta['time_reso_seconds']
                     if abs(last - first - (rows - 1) * duration) > meta['time_reso_seconds']: raise ValueError(f'SUBINT 时间戳不连续：{path}')
-                    if previous_end is not None and abs(epoch + first - duration / 2.0 - previous_end) > 2.0 * meta['time_reso_seconds']: raise ValueError(f'与上一个 FITS 之间有时间间隙：{path}')
+                    if previous_end is not None and abs(epoch + first - duration / 2.0 - previous_end) > 2.0 * meta['time_reso_seconds']:
+                        raise ValueError(f'与上一个 FITS 之间有时间间隙：{path}')
                     previous_end = epoch + last + duration / 2.0
-                if 'DAT_FREQ' in fields and np.any(np.diff(read_cell(raw, start, width, fields['DAT_FREQ'], 0)) <= 0): raise ValueError(f'需要频率升序的 FAST 数据：{path}')
+                if 'DAT_FREQ' in fields and np.any(np.diff(read_cell(raw, start, width, fields['DAT_FREQ'], 0)) <= 0):
+                    raise ValueError(f'需要频率升序的 FAST 数据：{path}')
             files.append(str(path.resolve()))
             offsets.append(offsets[-1] + rows * meta['nsblk'])
 
         rfi_ratio  = (core.RFI_TIME_RESOLUTION_US * 1e-6) / meta['time_reso_seconds']
         unit_ratio = (core.SEARCH_TIME_UNIT_US * 1e-6) / meta['time_reso_seconds']
-        if meta['nbits'] != 8 or meta['npol'] < 2 or meta['nchan'] % 512 or meta['obsbw_mhz'] <= 0 or not np.isclose(rfi_ratio, round(rfi_ratio)) or not np.isclose(unit_ratio, round(unit_ratio)):
+        if (
+            meta['nbits'] != 8 or meta['npol'] < 2
+            or meta['nchan'] % 512 or meta['obsbw_mhz'] <= 0
+            or not np.isclose(rfi_ratio, round(rfi_ratio))
+            or not np.isclose(unit_ratio, round(unit_ratio))
+        ):
             raise ValueError(f'需要频率升序 8-bit AA/BB 数据、512 倍数通道与标准采样间隔，当前 {meta}：{files[0]}')
         rel      = folder.relative_to(root)
         obs_id   = '__'.join((root.name, *rel.parts, prefix.rstrip('_-')))
@@ -237,7 +251,10 @@ def sample_burst_params(rng, sampling, freqs, tbin, red_table, burst_id):
     tau_1ghz_ms    = 0.0 if rng.random() < sampling['scatter_zero_fraction'] else float(np.exp(rng.uniform(*np.log(sampling['scatter_ms']))))
     snr_lo, snr_hi = sampling['snr_range']
     idx            = sampling['snr_index']
-    target_snr     = float(np.exp(rng.uniform(np.log(snr_lo), np.log(snr_hi)))) if idx == 1.0 else float((snr_lo ** (1.0 - idx) + rng.random() * (snr_hi ** (1.0 - idx) - snr_lo ** (1.0 - idx))) ** (1.0 / (1.0 - idx)))
+    target_snr     = (
+        float(np.exp(rng.uniform(np.log(snr_lo), np.log(snr_hi)))) if idx == 1.0
+        else float((snr_lo ** (1.0 - idx) + rng.random() * (snr_hi ** (1.0 - idx) - snr_lo ** (1.0 - idx))) ** (1.0 / (1.0 - idx)))
+    )
 
     if rng.random() < sampling['subpulse_prob']:
         n_comp     = int(rng.integers(2, 15))
@@ -356,7 +373,10 @@ def plan_scene(rng, sampling, segment_len, freqs, tbin, red_table, scene_id):
     is_rfi     = rng.random() < sampling['rfi_neg_prob']
 
     for _ in range(32):
-        primary  = sample_rfi_burst(rng, freqs, tbin, red_table, f'{scene_id}:rfi0') if is_rfi else sample_burst_params(rng, sampling, freqs, tbin, red_table, f'{scene_id}:0')
+        primary  = (
+            sample_rfi_burst(rng, freqs, tbin, red_table, f'{scene_id}:rfi0') if is_rfi
+            else sample_burst_params(rng, sampling, freqs, tbin, red_table, f'{scene_id}:0')
+        )
         env_s    = primary['effective_width_ms'] / 1000.0
         sub_s    = primary.get('subpulse_width_ms', primary['effective_width_ms']) / 1000.0
         multi    = len(primary['components']) > 1
@@ -424,16 +444,27 @@ def plan_scene(rng, sampling, segment_len, freqs, tbin, red_table, scene_id):
                     span = float(rng.choice(zoom_spans))
                 else:
                     lowest = effective_span_floor(primary, freqs[f0:f1], dt_search, block, spans)
-                    span   = float(np.exp(rng.uniform(np.log(lowest), np.log(spans.max())))) if (rng.random() < sampling['continuous_crop_fraction'] and spans.max() > lowest) else float(rng.choice(spans[spans >= lowest]))
+                    span   = (
+                        float(np.exp(rng.uniform(np.log(lowest), np.log(spans.max()))))
+                        if (rng.random() < sampling['continuous_crop_fraction'] and spans.max() > lowest)
+                        else float(rng.choice(spans[spans >= lowest]))
+                    )
                 uy        = sample_unit_position(rng, sampling['edge_fraction'])
                 neg_prob  = max(sampling['negative_dm_fraction'], 0.80) if primary['dm_pc_cm3'] < 80.0 else sampling['negative_dm_fraction']
                 allow_neg = primary['dm_pc_cm3'] < 500.0 and rng.random() < neg_prob
                 dm_start  = primary['dm_pc_cm3'] - uy * span if allow_neg else max(0.0, primary['dm_pc_cm3'] - uy * span)
-            views.append(dict(block_size=int(block), raw_block=int(block * down_raw), ux=ux, dm_start=float(dm_start), dm_span=float(span), band=band, zoom=zoom))
+            views.append(dict(
+                block_size=int(block), raw_block=int(block * down_raw), ux=ux,
+                dm_start=float(dm_start), dm_span=float(span), band=band, zoom=zoom,
+            ))
 
         # 计算所有视角与注入支持相对主爆发 TOA 的最左/最右原始采样偏移，确保整窗严格落在 segment 内
         left_sup, right_sup, delay_p = inj.burst_support_samples(primary, freqs, tbin)
-        if not is_rfi and primary['target_snr'] >= SATURATION_SNR and (multi or primary['effective_width_ms'] >= LPT_WIDTH_MS) and rng.random() < SATURATION_PROB:
+        if (
+            not is_rfi and primary['target_snr'] >= SATURATION_SNR
+            and (multi or primary['effective_width_ms'] >= LPT_WIDTH_MS)
+            and rng.random() < SATURATION_PROB
+        ):
             primary['recovery_samples'] = math.ceil(2.0 * sub_s / tbin)
             right_sup                  += primary['recovery_samples']
         rel_lo, rel_hi               = -left_sup - 64, delay_p + right_sup + 64
@@ -475,10 +506,24 @@ def plan_scene(rng, sampling, segment_len, freqs, tbin, red_table, scene_id):
             n_extra   = 1 if rng.random() < 0.7 else 2
             ref_view  = views[int(rng.integers(len(views)))]
             min_gap   = max(int(3.0 * primary.get('subpulse_width_ms', primary['effective_width_ms']) / (1000.0 * tbin)), ref_view['raw_block'] // 32)
-            comp_samp = dict(sampling, width_ms=[max(sampling['width_ms'][0], 0.2 * primary['width_ms_fwhm']), min(sampling['width_ms'][1], 2.0 * primary['width_ms_fwhm'])], scatter_ms=[sampling['scatter_ms'][0], min(sampling['scatter_ms'][1], max(sampling['scatter_ms'][0] * 2.0, 2.0 * primary['effective_width_ms']))])
+            comp_samp = dict(
+                sampling,
+                width_ms=[
+                    max(sampling['width_ms'][0], 0.2 * primary['width_ms_fwhm']),
+                    min(sampling['width_ms'][1], 2.0 * primary['width_ms_fwhm']),
+                ],
+                scatter_ms=[
+                    sampling['scatter_ms'][0],
+                    min(sampling['scatter_ms'][1], max(sampling['scatter_ms'][0] * 2.0, 2.0 * primary['effective_width_ms'])),
+                ],
+            )
             for c_idx in range(1, n_extra + 1):
                 comp = sample_burst_params(rng, comp_samp, freqs, tbin, red_table, f'{scene_id}:{c_idx}')
-                if rng.random() < 0.5: comp['dm_pc_cm3'] = float(np.clip(primary['dm_pc_cm3'] + rng.normal(0.0, 8.0), sampling['dm_range'][0], sampling['dm_range'][1]))
+                if rng.random() < 0.5:
+                    comp['dm_pc_cm3'] = float(np.clip(
+                        primary['dm_pc_cm3'] + rng.normal(0.0, 8.0),
+                        sampling['dm_range'][0], sampling['dm_range'][1],
+                    ))
                 c_left, c_right, c_delay = inj.burst_support_samples(comp, freqs, tbin)
                 c_lo                     = max(raw_start + c_left + 16, ref_view['raw_start'] + ref_view['raw_block'] // 16)
                 c_hi                     = min(raw_stop - c_delay - c_right - 16, ref_view['raw_start'] + ref_view['raw_block'] * 15 // 16)
@@ -602,7 +647,10 @@ def render_scene(scene, segment, chan_std, freqs, tbin, rng_seed):
 # 将多子脉冲分量按图内到达像素排序并合并间距小于 MIN_SUBPULSE_GAP 的相邻分量，返回可分辨子脉冲中心列表
 def resolved_subpulse_xs(burst, view, tbin):
 
-    comps  = sorted(((burst['toa_sample'] + off_ms / (1000.0 * tbin) - view['raw_start']) * 512.0 / view['raw_block'], weight) for off_ms, _, weight in inj.normalize_components(burst))
+    comps  = sorted(
+        ((burst['toa_sample'] + off_ms / (1000.0 * tbin) - view['raw_start']) * 512.0 / view['raw_block'], weight)
+        for off_ms, _, weight in inj.normalize_components(burst)
+    )
     groups = [[comps[0][0], comps[0][1]]]
     for gx, gw in comps[1:]:
         if gx - groups[-1][0] < MIN_SUBPULSE_GAP:
@@ -720,7 +768,10 @@ def generate_shard(manifest, output, shard):
 
                 scene_start = index
                 for view, image, bg_plane, view_resps in zip(scene['views'][:count - index], planes_inj, planes_bg, responses):
-                    targets = [item for burst, resp in zip(scene['bursts'], view_resps) for item in label_view(burst, view, resp, bg_plane, sampling['positive_snr'], tbin)]
+                    targets = [
+                        item for burst, resp in zip(scene['bursts'], view_resps)
+                        for item in label_view(burst, view, resp, bg_plane, sampling['positive_snr'], tbin)
+                    ]
                     boxes.extend([index, *box] for box in suppress_close_centers(targets))
                     slices.append(scene_start)
                     sources.append(source_f)
@@ -736,7 +787,11 @@ def generate_shard(manifest, output, shard):
 
             del segment
             seg_index += 1
-            print(json.dumps(dict(event='progress', shard=shard, images=index, count=count, segment=seg_index, obs=obs['obs_id'], seconds=round(time.monotonic() - started, 2))), flush=True)
+            print(json.dumps(dict(
+                event='progress', shard=shard,
+                images=index, count=count, segment=seg_index, obs=obs['obs_id'],
+                seconds=round(time.monotonic() - started, 2),
+            )), flush=True)
 
         out.create_dataset('annotations', data=np.asarray(boxes, np.float32))
         out.create_dataset('original_slice', data=np.asarray(slices, np.int32))
@@ -765,10 +820,23 @@ if __name__ == '__main__':
         sampling = vars(args).copy()
         for key in ('prepare', 'output', 'background_roots', 'count', 'shard_size', 'seed', 'slot', 'slots'): sampling.pop(key)
         bounds   = ('dm_range', 'snr_range', 'width_ms', 'center_mhz', 'bandwidth_mhz', 'scatter_ms')
-        errors   = [f'{key} 需要有限正数且下限小于上限，当前 {sampling[key]}' for key in bounds if not np.isfinite(sampling[key]).all() or not 0.0 < sampling[key][0] < sampling[key][1]]
-        probs    = ('low_dm_fraction', 'negative_dm_fraction', 'edge_fraction', 'scatter_zero_fraction', 'subpulse_prob', 'scint_prob', 'companion_prob', 'rfi_neg_prob', 'packed2_fraction', 'zero_dm_fraction', 'continuous_crop_fraction')
+        errors   = [
+            f'{key} 需要有限正数且下限小于上限，当前 {sampling[key]}'
+            for key in bounds
+            if not np.isfinite(sampling[key]).all() or not 0.0 < sampling[key][0] < sampling[key][1]
+        ]
+        probs    = (
+            'low_dm_fraction', 'negative_dm_fraction', 'edge_fraction',
+            'scatter_zero_fraction', 'subpulse_prob', 'scint_prob',
+            'companion_prob', 'rfi_neg_prob',
+            'packed2_fraction', 'zero_dm_fraction', 'continuous_crop_fraction',
+        )
         errors  += [f'{key} 须位于 [0, 1] 内，当前 {sampling[key]}' for key in probs if not 0.0 <= sampling[key] <= 1.0]
-        if min(args.count, args.shard_size, args.views_per_signal, args.segment_files, args.scenes_per_segment, *args.time_factors) < 1: errors.append('计数、分片、视角、段文件数与 time-factors 必须为正整数')
+        if min(
+            args.count, args.shard_size, args.views_per_signal,
+            args.segment_files, args.scenes_per_segment, *args.time_factors,
+        ) < 1:
+            errors.append('计数、分片、视角、段文件数与 time-factors 必须为正整数')
         if any(block < 512 or block % 512 for block in args.block_sizes): errors.append(f'block-sizes 必须是 512 的正整数倍，当前 {args.block_sizes}')
         if not np.isfinite(args.dm_spans).all() or min(args.dm_spans) <= 0.0: errors.append(f'dm-spans 必须为有限正数，当前 {args.dm_spans}')
         if not np.isfinite(args.positive_snr) or args.positive_snr <= 0: errors.append(f'positive-snr 必须为有限正数，当前 {args.positive_snr}')

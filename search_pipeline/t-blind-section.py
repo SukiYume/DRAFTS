@@ -58,7 +58,11 @@ if __name__ == '__main__':
     )
     print(f'[Run] section={args.section} data_path={args.data_path}', flush=True)
     print(f'[Run] output_root={output_root}', flush=True)
-    print(f'[Run] dm_min={args.dm_min} dm_range={args.dm_range} dm_step={args.dm_step} dm_threshold={args.dm_threshold} block_size={args.block_size} time_factor={args.time_factor}', flush=True)
+    print(
+        f'[Run] dm_min={args.dm_min} dm_range={args.dm_range} dm_step={args.dm_step} '
+        f'dm_threshold={args.dm_threshold} block_size={args.block_size} time_factor={args.time_factor}',
+        flush=True,
+    )
     print(f'[Run] detector={args.detector_type} ckpt={detector_ckpt}', flush=True)
     print(f'[Run] classifier=convnext_small ckpt={classifier_ckpt}', flush=True)
 
@@ -74,14 +78,22 @@ if __name__ == '__main__':
     failures = []
     for identifier, fits_list, info in section_file_lists:
         save_path = output_root / info['source'] / 'CentData' / info['date'] / info['beam']
-        print(f"[{'DryRun' if args.dry_run else 'Run'}] {identifier}: files={len(fits_list)} n_search_files={info.get('n_search_files', len(fits_list))} save_path={save_path}", flush=True)
+        print(
+            f"[{'DryRun' if args.dry_run else 'Run'}] {identifier}: files={len(fits_list)} "
+            f"n_search_files={info.get('n_search_files', len(fits_list))} save_path={save_path}",
+            flush=True,
+        )
         if args.dry_run: continue
         try:
             # 与 gate 相同：整个 beam 一次处理时先清掉旧结果；section 切片任务（有 n_search_files）多段共用输出目录，不能清理
             if info.get('n_search_files') is None and save_path.is_dir():
                 print(f'[Run] cleaning previous beam outputs: {save_path}', flush=True)
                 shutil.rmtree(save_path)
-            gate.process_fits_list(fits_list, save_path, model, class_model, process_config, decode_fn=decode_fn, n_search_files=info.get('n_search_files'), task_identifier=identifier, task_info=info, bad_fits_log=str(output_root / 'bad_fits.log'))
+            gate.process_fits_list(
+                fits_list, save_path, model, class_model, process_config, decode_fn=decode_fn,
+                n_search_files=info.get('n_search_files'), task_identifier=identifier, task_info=info,
+                bad_fits_log=str(output_root / 'bad_fits.log'),
+            )
             print(f'[Run] done {identifier}', flush=True)
         except Exception as exc:  # 单个任务失败不中断其余任务；失败原因已随 traceback 打印
             print(f'Error processing {identifier}: {exc}', flush=True)

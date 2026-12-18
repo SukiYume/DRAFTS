@@ -76,7 +76,12 @@ EXCLUDED_NAME_TAGS = ('_N_', '_W_', '_F_')
 def organize_file_lists(data_path, beam_filter=None):
 
     path     = Path(data_path)
-    all_fits = sorted(item.name for item in path.iterdir() if item.is_file() and item.suffix == '.fits' and not item.name.startswith('.') and not any(tag in item.name for tag in EXCLUDED_NAME_TAGS))
+    all_fits = sorted(
+        item.name for item in path.iterdir()
+        if item.is_file() and item.suffix == '.fits'
+        and not item.name.startswith('.')
+        and not any(tag in item.name for tag in EXCLUDED_NAME_TAGS)
+    )
     if not all_fits:
         subdirs = sorted(item for item in path.iterdir() if item.is_dir())
         return [task for subdir in subdirs for task in organize_file_lists(subdir, beam_filter)]
@@ -104,7 +109,13 @@ def organize_file_lists_from_roots(data_paths, beam_filter=None):
     tasks = []
     for data_path in data_paths:
         root   = Path(data_path).name
-        tasks += [(identifier if root in (info['source'], info['date']) else f'{root}_{identifier}', files, {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)}) for identifier, files, info in organize_file_lists(data_path, beam_filter)]
+        tasks += [
+            (
+                identifier if root in (info['source'], info['date']) else f'{root}_{identifier}',
+                files, {**info, 'root': root, 'direct_fits': Path(files[0]).parent == Path(data_path)},
+            )
+            for identifier, files, info in organize_file_lists(data_path, beam_filter)
+        ]
 
     return tasks
 
@@ -208,7 +219,11 @@ if __name__ == '__main__':
             if info.get('n_search_files') is None and save_path.is_dir():
                 print(f'Cleaning previous beam outputs: {save_path}')
                 shutil.rmtree(save_path)
-            process_fits_list(fits_list, save_path, model, class_model, config, decode_fn=decode_fn, n_search_files=info.get('n_search_files'), task_identifier=identifier, task_info=info, bad_fits_log=os.path.splitext(log_file)[0] + '_bad_fits.log')
+            process_fits_list(
+                fits_list, save_path, model, class_model, config, decode_fn=decode_fn,
+                n_search_files=info.get('n_search_files'), task_identifier=identifier, task_info=info,
+                bad_fits_log=os.path.splitext(log_file)[0] + '_bad_fits.log',
+            )
             print(f'Successfully processed {identifier}')
             with open(log_file, 'a', encoding='utf-8') as stream:
                 stream.write(f'{identifier}\n')

@@ -178,7 +178,14 @@ def load_fits_file(host_data, reverse, out=None):
 
     raw, layout = host_data
     out         = cp.empty((layout['samples'], layout['nchan']), dtype=cp.uint16) if out is None else out
-    UNPACK_KERNEL(((out.size + 255) // 256,), (256,), (cp.asarray(raw), out, np.int64(out.size), np.int64(raw.shape[1]), np.int32(layout['nsblk']), np.int32(layout['npol']), np.int32(layout['nchan']), np.int32(layout['nbits']), np.int32(layout['pol_count']), np.int32(reverse)))
+    UNPACK_KERNEL(
+        ((out.size + 255) // 256,), (256,),
+        (
+            cp.asarray(raw), out, np.int64(out.size), np.int64(raw.shape[1]),
+            np.int32(layout['nsblk']), np.int32(layout['npol']), np.int32(layout['nchan']), np.int32(layout['nbits']),
+            np.int32(layout['pol_count']), np.int32(reverse),
+        ),
+    )
 
     return out
 
@@ -306,7 +313,11 @@ void make_coarse_time(const unsigned short* raw_data, float* coarse_time,
 
 # 以下 RFI 掩码在 d-center-binary-core.py、d-dm-time.py、dataset_generation/d-center-binary-core.py 中逐字相同，修改时三处同步。
 # 逐通道累加 d² / (1 + d²)，d 为归一化强度与 1 的差，单点贡献上限固定为 1
-BOUNDED_VAR_SUM = cp.ReductionKernel('T x', 'float64 out', '(((double)x - 1.0) * ((double)x - 1.0)) / (1.0 + ((double)x - 1.0) * ((double)x - 1.0))', 'a + b', 'out = a', '0', 'bounded_var_sum')
+BOUNDED_VAR_SUM = cp.ReductionKernel(
+    'T x', 'float64 out',
+    '(((double)x - 1.0) * ((double)x - 1.0)) / (1.0 + ((double)x - 1.0) * ((double)x - 1.0))',
+    'a + b', 'out = a', '0', 'bounded_var_sum',
+)
 
 
 # 掩码滑动中位数：在半宽 half_win 的反射窗口内求有效元素中位数，用 +inf 占位排序避免 nanmedian 逐行循环；有效点数不足 5 时回退到全局干净中位数
@@ -456,7 +467,14 @@ def fill_padding_gpu(raw_data_gpu, padding, source_rows, seed):
 
     uniform_high = (2 ** nbits - 1) * pol_count + 1
     for start, stop in padding:
-        FILL_PADDING_KERNEL(((nchan + 255) // 256, min(stop - start, 65535)), (256,), (raw_data_gpu, source_rows, source_rows.size, uniform_high, start, stop, nchan, np.uint64(seed)))
+        FILL_PADDING_KERNEL(
+            ((nchan + 255) // 256, min(stop - start, 65535)), (256,),
+            (
+                raw_data_gpu, source_rows, source_rows.size, uniform_high,
+                start, stop, nchan,
+                np.uint64(seed),
+            ),
+        )
 
 
 # RFI：在 393.216 us × 512 coarse channel 统计矩阵上 +1 -> 除以通道均值 -> 双尺度有界方差相对两遍局域平滑带通找坏通道 ->
@@ -479,7 +497,13 @@ def rfi_mask_gpu(raw_data_gpu, padding, cfg, seed):
 
     # 统计矩阵与原始单位的通道均值（消色散带通归一化用）
     coarse_time_gpu = cp.empty((rfi_time_bins, 512), dtype=cp.float32)
-    COARSE_TIME_KERNEL(((rfi_time_bins * 512 + 255) // 256,), (256,), (raw_data_gpu, coarse_time_gpu, rfi_time_bins, input_time, nchan, rfi_down_time_rate, down_freq_rate))
+    COARSE_TIME_KERNEL(
+        ((rfi_time_bins * 512 + 255) // 256,), (256,),
+        (
+            raw_data_gpu, coarse_time_gpu,
+            rfi_time_bins, input_time, nchan, rfi_down_time_rate, down_freq_rate,
+        ),
+    )
     coarse_time_gpu = coarse_time_gpu[valid_gpu]
     coarse_mean_gpu = coarse_time_gpu.mean(axis=0)
     bad_channel_gpu = cp.zeros(512, dtype=cp.bool_)
@@ -501,7 +525,10 @@ def rfi_mask_gpu(raw_data_gpu, padding, cfg, seed):
             bad_time_gpu = zero_dm_time_mask_gpu(coarse_time_gpu, bad_channel_gpu, coarse_freq, dt, cfg.rfi_zero_dm_sigma, valid_gpu)
 
         if cfg.verbose:
-            print(f'[RFI] masked {int(bad_channel_gpu.sum())}/512 coarse channels, {int(bad_time_gpu.sum())}/{rfi_time_bins} zero-DM bins of {RFI_TIME_RESOLUTION_US:g} us')
+            print(
+                f'[RFI] masked {int(bad_channel_gpu.sum())}/512 coarse channels, '
+                f'{int(bad_time_gpu.sum())}/{rfi_time_bins} zero-DM bins of {RFI_TIME_RESOLUTION_US:g} us'
+            )
 
     # 噪声填充的源行：有效且未被零 DM 判坏的时间格内的全部原始采样行；补齐段直接写入显存
     clean_bins    = cp.flatnonzero(valid_gpu & ~bad_time_gpu).astype(cp.int32)
@@ -637,10 +664,23 @@ def d_dm_time_g(raw_data_gpu, coarse_mean_gpu, rfi_args, shift_qr_gpu, dm_time_g
     for freq_start in range(0, nchan, channel_chunk):
         freq_count = min(channel_chunk, nchan - freq_start)
         grid       = ((q_len + 31) // 32, (freq_count + 31) // 32)
-        args       = (raw_data_gpu, coarse_mean_gpu, np.float32(pol_count), *rfi_args, block_sum_gpu, window_sum_gpu, input_time, nchan, freq_start, freq_count, rfi_down_time_rate, down_freq_rate, rate, q_len)
+        args       = (
+            raw_data_gpu, coarse_mean_gpu, np.float32(pol_count), *rfi_args,
+            block_sum_gpu, window_sum_gpu,
+            input_time, nchan, freq_start, freq_count,
+            rfi_down_time_rate, down_freq_rate, rate, q_len,
+        )
         WINDOW_SUM_KERNEL(grid, (32, 32), (*args, 0))  # 第一遍：块和
         WINDOW_SUM_KERNEL(grid, (32, 32), (*args, 1))  # 第二遍：窗口和
-        DEDISPERSE_KERNEL(((n_pixels + 31) // 32, (dm_trials + 31) // 32), (32, 32), (dm_time_gpu, window_sum_gpu, shift_qr_gpu, nchan, nchan // 2 - 1, dm_trials, freq_start, freq_count, n_pixels, input_time, rate, q_len, down_freq_rate))
+        DEDISPERSE_KERNEL(
+            ((n_pixels + 31) // 32, (dm_trials + 31) // 32), (32, 32),
+            (
+                dm_time_gpu, window_sum_gpu, shift_qr_gpu,
+                nchan, nchan // 2 - 1, dm_trials,
+                freq_start, freq_count,
+                n_pixels, input_time, rate, q_len, down_freq_rate,
+            ),
+        )
 
 
 # normalize_batch_gpu 在 d-center-binary-core.py 与 d-dm-time.py 中逐字相同，修改时两边同步。
@@ -703,7 +743,16 @@ def classify_dual_batch(groups, raw_data_gpu, rfi_args, class_model, cfg):
     for apply_rfi in (0, 1):
         # 一次 launch 生成整批 (N, class_block_size, 512) cutout，原位预处理；S/N 只用第二轮掩码切片归一化前的轮廓
         cutout = cp.empty((len(groups), cfg.class_block_size, 512), dtype=cp.float32)
-        CUTOUT_KERNEL(((cfg.class_block_size * 512 + 127) // 128, len(groups)), (128,), (cutout, raw_data_gpu, shifts_gpu, starts_gpu, *rfi_args, np.int32(apply_rfi), raw_data_gpu.shape[0], nchan, cfg.class_block_size, down_time_rate, down_freq_rate, rfi_down_time_rate, np.float32(1.0 / pol_count)))
+        CUTOUT_KERNEL(
+            ((cfg.class_block_size * 512 + 127) // 128, len(groups)), (128,),
+            (
+                cutout, raw_data_gpu, shifts_gpu, starts_gpu,
+                *rfi_args, np.int32(apply_rfi),
+                raw_data_gpu.shape[0], nchan, cfg.class_block_size,
+                down_time_rate, down_freq_rate, rfi_down_time_rate,
+                np.float32(1.0 / pol_count),
+            ),
+        )
         batch  = torch.from_dlpack(cutout).add_(1.0)
         batch /= batch.mean(dim=1, keepdim=True)
         if apply_rfi: profile = batch.mean(dim=2)
@@ -983,7 +1032,10 @@ def process_fits_list(fits_list, save_path, model, class_model, cfg, decode_fn, 
                     if len(pending_output) == 16:
                         pending_output.popleft().result()
                     npy_arrays, plots, records = [], [], []
-                    for (_, _, cands), burst, snr, raw_score, masked_score in classify_dual_batch(groups[batch_start:batch_start + cfg.classifier_batch_size], raw_data_gpu, rfi_args, class_model, cfg):
+                    for (_, _, cands), burst, snr, raw_score, masked_score in classify_dual_batch(
+                        groups[batch_start:batch_start + cfg.classifier_batch_size],
+                        raw_data_gpu, rfi_args, class_model, cfg,
+                    ):
                         class_score = min(raw_score, masked_score)
                         for cand in cands:
                             idx, band, chunk = cand['idx'], cand['band'], cand['chunk']
@@ -998,7 +1050,10 @@ def process_fits_list(fits_list, save_path, model, class_model, cfg, decode_fn, 
                                 if idx not in base_images:
                                     base_images[idx] = cv2.cvtColor((images[idx].cpu().numpy() * 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
                                 snr_label = f'{snr:.2f}' if snr is not None else 'NA'
-                                jpg_path  = os.path.join(save_path, f"{block_name}-TS{j:0>2d}-FS{band}-BX{cand['box_idx']}-DM{cand['dm']:.1f}-SNR{snr_label}.jpg")
+                                jpg_path  = os.path.join(
+                                    save_path,
+                                    f"{block_name}-TS{j:0>2d}-FS{band}-BX{cand['box_idx']}-DM{cand['dm']:.1f}-SNR{snr_label}.jpg",
+                                )
                                 plots.append((base_images[idx], cand, burst, jpg_path, image_centers[idx]))
                             if manifest is not None:
                                 toa_sec = cand['toa_samp'] * (time_reso * down_time_rate)

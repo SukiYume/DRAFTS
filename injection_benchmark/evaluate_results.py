@@ -119,7 +119,10 @@ def candidate_rank_key(cand):
 # 判断两个候选是否在 DM 与全局采样容差内
 def candidate_close(a, b, dm_tolerance, time_tolerance_samples):
 
-    return abs(float(a['pred_dm_pc_cm3']) - float(b['pred_dm_pc_cm3'])) <= dm_tolerance and abs(int(a['_pred_toa_global_raw_sample']) - int(b['_pred_toa_global_raw_sample'])) <= time_tolerance_samples
+    return (
+        abs(float(a['pred_dm_pc_cm3']) - float(b['pred_dm_pc_cm3'])) <= dm_tolerance
+        and abs(int(a['_pred_toa_global_raw_sample']) - int(b['_pred_toa_global_raw_sample'])) <= time_tolerance_samples
+    )
 
 
 # 将分类后候选聚类成事件，要求新成员与事件内全部已有成员均满足容差（直径约束，防单链桥接）
@@ -132,7 +135,10 @@ def build_candidate_events(candidates_with_global, dm_tolerance, time_tolerance_
         compatible = [event for event in events if all(candidate_close(cand, member, dm_tolerance, time_tolerance_samples) for member in event.members)]
         matched    = min(
             compatible,
-            key     = lambda event: abs(float(cand['pred_dm_pc_cm3']) - float(event.representative['pred_dm_pc_cm3'])) / max(float(dm_tolerance), 1e-6) + abs(int(cand['_pred_toa_global_raw_sample']) - int(event.representative['_pred_toa_global_raw_sample'])) / max(int(time_tolerance_samples), 1),
+            key     = lambda event: (
+                abs(float(cand['pred_dm_pc_cm3']) - float(event.representative['pred_dm_pc_cm3'])) / max(float(dm_tolerance), 1e-6)
+                + abs(int(cand['_pred_toa_global_raw_sample']) - int(event.representative['_pred_toa_global_raw_sample'])) / max(int(time_tolerance_samples), 1)
+            ),
             default = None,
         )
         if matched is None:
@@ -152,7 +158,11 @@ def event_match_to_truth(event, truth, dm_tolerance, time_tolerance_samples):
         dm_error           = float(cand['pred_dm_pc_cm3']) - float(truth['dm_pc_cm3'])
         time_error_samples = int(cand['_pred_toa_global_raw_sample']) - truth_global
         if abs(dm_error) > dm_tolerance or abs(time_error_samples) > time_tolerance_samples: continue
-        rank = abs(time_error_samples) / max(1, time_tolerance_samples) + abs(dm_error) / max(1e-6, dm_tolerance) - 0.05 * float(cand.get('classifier_score', 0.0) or 0.0)
+        rank = (
+            abs(time_error_samples) / max(1, time_tolerance_samples)
+            + abs(dm_error) / max(1e-6, dm_tolerance)
+            - 0.05 * float(cand.get('classifier_score', 0.0) or 0.0)
+        )
         if best is None or rank < best[0]: best = (rank, cand, dm_error, time_error_samples)
 
     return best
@@ -201,19 +211,32 @@ def annotate_false_positive_cell(cand, truth_rows):
     out['assigned_quantization']    = best_truth.get('quantization', '')
     out['assigned_toa_delta_ms']    = best_dt_ms
     out['assigned_dm_delta_pc_cm3'] = best_dm_error
-    for key in ('fluence_snr', 'dm_pc_cm3', 'width_ms_fwhm', 'bandwidth_mhz_fwhm', 'scattering_ms_at_1ghz', 'scattering_ms_at_highest_freq', 'center_freq_mhz', 'effective_channels_fwhm', 'template_l2_norm', 'frequency_integrated_peak_snr', 'per_channel_peak_snr'):
+    for key in (
+        'fluence_snr', 'dm_pc_cm3', 'width_ms_fwhm', 'bandwidth_mhz_fwhm',
+        'scattering_ms_at_1ghz', 'scattering_ms_at_highest_freq',
+        'center_freq_mhz', 'effective_channels_fwhm',
+        'template_l2_norm', 'frequency_integrated_peak_snr', 'per_channel_peak_snr',
+    ):
         out[f'assigned_{key}'] = best_truth.get(key, '')
 
     return out
 
 
 # 执行候选事件聚类、truth-event 二分图全局匹配与误报提取，返回 (matches, false_positives, 事件总数)
-def match_candidates(truth_rows, candidate_rows, dm_tolerance, time_tolerance_ms, event_dedup_dm_tolerance=None, event_dedup_time_tolerance_ms=None, source_dm_tolerance=None, source_time_tolerance_ms=None):
+def match_candidates(
+    truth_rows, candidate_rows, dm_tolerance, time_tolerance_ms,
+    event_dedup_dm_tolerance=None, event_dedup_time_tolerance_ms=None,
+    source_dm_tolerance=None, source_time_tolerance_ms=None,
+):
 
     source_dm_tol, source_time_ms = normalize_source_tolerances(dm_tolerance, time_tolerance_ms, source_dm_tolerance, source_time_tolerance_ms)
 
     # 1. 将所有候选对齐到全局原始采样时间轴
-    stem_to_index          = {str(row['output_file_stem']): int(float(row['output_file_index'])) for row in truth_rows if 'output_file_stem' in row and 'output_file_index' in row}
+    stem_to_index          = {
+        str(row['output_file_stem']): int(float(row['output_file_index']))
+        for row in truth_rows
+        if 'output_file_stem' in row and 'output_file_index' in row
+    }
     file_number_base       = infer_file_number_base(truth_rows)
     n_time                 = int(float(truth_rows[0]['rows_per_file'])) * int(float(truth_rows[0]['nsblk'])) if truth_rows else 0
     candidates_with_global = []
@@ -310,7 +333,11 @@ def bin_summary(rows, key, bins):
 
     out = []
     for lo, hi in zip(bins[:-1], bins[1:]):
-        subset   = [row for row in rows if key in row and row.get(key, '') != '' and (lo <= float(row[key]) < hi or (hi == bins[-1] and lo <= float(row[key]) <= hi))]
+        subset   = [
+            row for row in rows
+            if key in row and row.get(key, '') != ''
+            and (lo <= float(row[key]) < hi or (hi == bins[-1] and lo <= float(row[key]) <= hi))
+        ]
         detected = sum(1 for row in subset if row['detected'])
         total    = len(subset)
         out.append({'parameter': key, 'bin_low': lo, 'bin_high': hi, 'n_injected': total, 'n_detected': detected, 'recall': detected / total if total else ''})
@@ -375,7 +402,10 @@ def plot_fluence_snr_dm_heatmap(rows, output):
 def evaluate(args):
 
     # 1. 读取真值与候选并匹配
-    source_dm_tolerance, source_time_tolerance_ms = normalize_source_tolerances(args.dm_tolerance, args.time_tolerance_ms, args.source_dm_tolerance, args.source_time_tolerance_ms)
+    source_dm_tolerance, source_time_tolerance_ms = normalize_source_tolerances(
+        args.dm_tolerance, args.time_tolerance_ms,
+        args.source_dm_tolerance, args.source_time_tolerance_ms,
+    )
     truth_rows     = read_jsonl(args.truth)
     if not truth_rows: raise ValueError(f'真值清单为空 {args.truth}')
     paths = candidate_paths(args.candidates)
@@ -394,7 +424,11 @@ def evaluate(args):
                 'plot_path'           : row['jpg_path'],
             })
 
-    matches, false_positives, candidate_event_count = match_candidates(truth_rows, candidate_rows, args.dm_tolerance, args.time_tolerance_ms, args.event_dedup_dm_tolerance, args.event_dedup_time_tolerance_ms, source_dm_tolerance, source_time_tolerance_ms)
+    matches, false_positives, candidate_event_count = match_candidates(
+        truth_rows, candidate_rows, args.dm_tolerance, args.time_tolerance_ms,
+        args.event_dedup_dm_tolerance, args.event_dedup_time_tolerance_ms,
+        source_dm_tolerance, source_time_tolerance_ms,
+    )
     detected  = sum(1 for row in matches if row['detected'])
     localized = sum(1 for row in matches if row.get('localized_within_tolerance') is True)
     total     = len(matches)
@@ -458,7 +492,10 @@ def evaluate(args):
         'recall_fluence_snr_ge_20'            : ge20_det / max(1, ge20_total),
         'false_positive_count'                : len(false_positives),
         'false_positive_unit'                 : 'deduplicated_detection_event',
-        'false_positive_definition'           : 'A post-classifier detection event is a false positive only if none of its slice/chunk candidates falls within the source-level DM/time association tolerance of any injected source.',
+        'false_positive_definition'           : (
+            'A post-classifier detection event is a false positive only if none of its '
+            'slice/chunk candidates falls within the source-level DM/time association tolerance of any injected source.'
+        ),
         'dm_tolerance_pc_cm3'                 : args.dm_tolerance,
         'time_tolerance_ms'                   : args.time_tolerance_ms,
         'source_dm_tolerance_pc_cm3'          : source_dm_tolerance,

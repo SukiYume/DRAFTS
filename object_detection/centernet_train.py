@@ -145,7 +145,11 @@ def train_one_epoch(model, loader, optimizer, device, scaler, amp_enabled, rank,
         values    = require_finite(checks, (loss.detach(), parts['hm'], parts['offset']), rank, global_step)
         scaler.step(optimizer)
         scaler.update()
-        if scaler.is_enabled() and scaler.get_scale() < 1.0: raise FloatingPointError(f'AMP loss scale collapsed to {scaler.get_scale():g}; rank={rank}, global_step={global_step}. Gradients keep overflowing in FP16.')
+        if scaler.is_enabled() and scaler.get_scale() < 1.0:
+            raise FloatingPointError(
+                f'AMP loss scale collapsed to {scaler.get_scale():g}; rank={rank}, global_step={global_step}. '
+                'Gradients keep overflowing in FP16.'
+            )
         ema.update(model)
         global_step += 1
         scheduler.step_update(global_step)
@@ -254,7 +258,11 @@ def launch_distributed():
 
         return
 
-    torchrun = [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--nproc-per-node', str(config.launch_distributed), os.path.abspath(__file__)]
+    torchrun = [
+        sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nnodes=1',
+        '--nproc-per-node', str(config.launch_distributed),
+        os.path.abspath(__file__),
+    ]
     env      = os.environ.copy()
     for attempt in range(2):
         print(f'[通信预检] {"默认配置" if attempt == 0 else "兼容配置：关闭 NCCL P2P 和 IB"}', flush=True)
@@ -323,18 +331,28 @@ def train(args):
     if world_size > 1: sync_barrier(local_rank)
 
     # 2. 构建数据集与 DataLoader
-    train_df, val_df = get_train_val(args.data_path, train_ratio=args.train_ratio, seed=args.seed, dataset_weights=args.dataset_weights, epoch_samples=args.epoch_samples)
+    train_df, val_df = get_train_val(
+        args.data_path, train_ratio=args.train_ratio, seed=args.seed,
+        dataset_weights=args.dataset_weights, epoch_samples=args.epoch_samples,
+    )
     common           = dict(imgsz=args.imgsz, down_ratio=args.down_ratio, max_objs=args.max_objs, center_radius=args.center_radius)
     train_data       = H5CenterNetDataset(train_df, val=False, **common)
     val_data         = H5CenterNetDataset(val_df, val=True, **common)
     train_sampler    = DistributedSampler(train_data, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
     val_sampler      = ShardSampler(len(val_data), rank, world_size)
-    loader_kw        = dict(num_workers=args.num_workers, pin_memory=torch.cuda.is_available(), collate_fn=centernet_collate_fn, persistent_workers=args.num_workers > 0, worker_init_fn=partial(init_worker, rank=rank, base_seed=args.seed) if args.num_workers > 0 else None)
+    loader_kw        = dict(
+        num_workers=args.num_workers, pin_memory=torch.cuda.is_available(),
+        collate_fn=centernet_collate_fn, persistent_workers=args.num_workers > 0,
+        worker_init_fn=partial(init_worker, rank=rank, base_seed=args.seed) if args.num_workers > 0 else None,
+    )
     train_loader     = DataLoader(train_data, batch_size=args.batch_size, shuffle=train_sampler is None, sampler=train_sampler, drop_last=True, **loader_kw)
     val_loader       = DataLoader(val_data, batch_size=args.batch_size, shuffle=False, sampler=val_sampler, **loader_kw)
 
     # 3. 构建模型、EMA、优化器与按步余弦调度器
-    model = build_centernet_model(backbone=args.backbone, pretrained=args.pretrained and not (args.init_weights or args.resume), down_ratio=args.down_ratio, head_ch=args.head_ch).to(device)
+    model = build_centernet_model(
+        backbone=args.backbone, pretrained=args.pretrained and not (args.init_weights or args.resume),
+        down_ratio=args.down_ratio, head_ch=args.head_ch,
+    ).to(device)
     if args.channels_last and device.type == 'cuda': model = model.to(memory_format=torch.channels_last)
     if args.init_weights:
         state = torch.load(args.init_weights, map_location=device, weights_only=True)
@@ -347,24 +365,40 @@ def train(args):
 
     optimizer       = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     steps_per_epoch = len(train_loader)
-    scheduler       = CosineLRScheduler(optimizer, t_initial=(args.epochs - args.start_epoch - args.warmup_epochs) * steps_per_epoch, lr_min=args.lr_min, warmup_t=args.warmup_epochs * steps_per_epoch, warmup_lr_init=args.warmup_lr, t_in_epochs=False, warmup_prefix=True)
+    scheduler       = CosineLRScheduler(
+        optimizer, t_initial=(args.epochs - args.start_epoch - args.warmup_epochs) * steps_per_epoch, lr_min=args.lr_min,
+        warmup_t=args.warmup_epochs * steps_per_epoch, warmup_lr_init=args.warmup_lr,
+        t_in_epochs=False, warmup_prefix=True,
+    )
     amp_enabled     = args.amp and device.type == 'cuda'
-    if amp_enabled and args.amp_dtype == 'bfloat16' and not torch.cuda.is_bf16_supported(): raise ValueError('当前 GPU 不支持 BF16，请改用 --amp-dtype float16 或关闭 --amp')
+    if amp_enabled and args.amp_dtype == 'bfloat16' and not torch.cuda.is_bf16_supported():
+        raise ValueError('当前 GPU 不支持 BF16，请改用 --amp-dtype float16 或关闭 --amp')
     scaler = GradScaler('cuda', enabled=amp_enabled and args.amp_dtype == 'float16')
 
     if rank == 0:
-        run_info = {**vars(args), 'world_size': world_size, 'effective_batch_size': args.batch_size * world_size, 'steps_per_epoch': steps_per_epoch, 'total_steps': steps_per_epoch * (args.epochs - args.start_epoch)}
+        run_info = {
+            **vars(args), 'world_size': world_size, 'effective_batch_size': args.batch_size * world_size,
+            'steps_per_epoch': steps_per_epoch, 'total_steps': steps_per_epoch * (args.epochs - args.start_epoch),
+        }
         with open(os.path.join(log_dir, 'args.json'), 'w', encoding='utf-8') as f:
             json.dump(run_info, f, indent=4, ensure_ascii=False, default=str)
 
     # 4. 可选断点续训
     start_epoch, global_step, best_score, logs = args.start_epoch, 0, -float('inf'), []
     if args.init_weights and rank == 0:
-        print(f'Initialized model and EMA from {args.init_weights}; optimizer reset; training epochs {start_epoch + 1}..{args.epochs}; fresh schedule with {args.warmup_epochs} warmup epochs', flush=True)
+        print(
+            f'Initialized model and EMA from {args.init_weights}; optimizer reset; '
+            f'training epochs {start_epoch + 1}..{args.epochs}; '
+            f'fresh schedule with {args.warmup_epochs} warmup epochs',
+            flush=True,
+        )
     if args.resume:
         ckpt   = torch.load(args.resume, map_location=device)
         full   = 'model_state_dict' in ckpt
-        states = {'model': ckpt['model_state_dict'], 'ema': ckpt.get('ema_state_dict', {}), 'optimizer': {f'{p}.{n}': v for p, s in ckpt['optimizer_state_dict']['state'].items() for n, v in s.items()}} if full else {'model': ckpt}
+        states = {
+            'model': ckpt['model_state_dict'], 'ema': ckpt.get('ema_state_dict', {}),
+            'optimizer': {f'{p}.{n}': v for p, s in ckpt['optimizer_state_dict']['state'].items() for n, v in s.items()},
+        } if full else {'model': ckpt}
         for name, state in states.items():
             bad = [key for key, value in state.items() if torch.is_tensor(value) and not torch.isfinite(value).all().item()]
             if bad: raise ValueError(f'checkpoint {name} 含非有限张量：{bad[:8]}')
@@ -387,12 +421,18 @@ def train(args):
     # 5. 逐轮训练、验证与保存
     close_mosaic_epoch = args.epochs - args.close_mosaic_epochs
     swa_window         = deque(maxlen=args.swa_last_n) if rank == 0 and args.swa_last_n > 0 else None
-    metric_keys        = ('score', 'f1', 'f1_conf', 'precision', 'recall', 'center_quality', 'mean_center_dist', 'p50_center_dist', 'p90_center_dist', 'p95_center_dist')
+    metric_keys        = (
+        'score', 'f1', 'f1_conf', 'precision', 'recall',
+        'center_quality', 'mean_center_dist', 'p50_center_dist', 'p90_center_dist', 'p95_center_dist',
+    )
     for epoch in range(start_epoch, args.epochs):
         if train_sampler is not None: train_sampler.set_epoch(epoch)
         if epoch == close_mosaic_epoch and train_data.mosaic_prob > 0:
             train_data.mosaic_prob = 0.0
-            train_loader           = DataLoader(train_data, batch_size=args.batch_size, shuffle=train_sampler is None, sampler=train_sampler, drop_last=True, **loader_kw)
+            train_loader           = DataLoader(
+                train_data, batch_size=args.batch_size,
+                shuffle=train_sampler is None, sampler=train_sampler, drop_last=True, **loader_kw,
+            )
             if rank == 0: print(f'Mosaic disabled for last {args.close_mosaic_epochs} epochs')
         if rank == 0: print(f"\n{'=' * 80}\n  Epoch {epoch + 1}/{args.epochs}  |  LR {optimizer.param_groups[0]['lr']:.6e}\n{'=' * 80}")
 
@@ -409,7 +449,11 @@ def train(args):
         print(f"  Valid Loss: {val_avg['loss']:.6f}  |  hm={val_avg['hm']:.4f}  off={val_avg['offset']:.4f}")
         print(f"  {'-' * 76}")
         for tag, m in (('EMA', metrics), ('RAW', metrics_raw)):
-            print(f"  [{tag}] score={m['score']:.4f}  |  F1={m['f1']:.4f} @ conf={m['f1_conf']:.3f}  |  P={m['precision']:.4f}  R={m['recall']:.4f}  |  p90_dist={m['p90_center_dist']:.3f}px  CQ={m['center_quality']:.4f}  (thr={m['dist_thr']:g})")
+            print(
+                f"  [{tag}] score={m['score']:.4f}  |  F1={m['f1']:.4f} @ conf={m['f1_conf']:.3f}  |  "
+                f"P={m['precision']:.4f}  R={m['recall']:.4f}  |  "
+                f"p90_dist={m['p90_center_dist']:.3f}px  CQ={m['center_quality']:.4f}  (thr={m['dist_thr']:g})"
+            )
 
         # 5.2 记录日志并保存权重与断点
         row = {'epoch': epoch + 1, 'lr': optimizer.param_groups[0]['lr'], 'dist_thr': metrics['dist_thr']}
@@ -450,7 +494,11 @@ def train(args):
         swa_state = {}
         for k in swa_window[0]:
             tensors      = [sd[k] for sd in swa_window]
-            swa_state[k] = swa_window[-1][k] if k.endswith(('.running_mean', '.running_var', '.num_batches_tracked')) or not tensors[0].is_floating_point() else torch.stack([t.float() for t in tensors]).mean(dim=0).to(tensors[0].dtype)
+            swa_state[k] = (
+                swa_window[-1][k]
+                if k.endswith(('.running_mean', '.running_var', '.num_batches_tracked')) or not tensors[0].is_floating_point()
+                else torch.stack([t.float() for t in tensors]).mean(dim=0).to(tensors[0].dtype)
+            )
         torch.save(swa_state, os.path.join(log_dir, 'swa_model_ema.pth'))
         print(f'SWA: averaged last {len(swa_window)} EMA snapshots (weights mean, BN stats from last) -> swa_model_ema.pth')
 

@@ -22,7 +22,11 @@ PARAM_SPECS      = {
     'dm_pc_cm3'             : {'label': 'DM (pc cm$^{-3}$)', 'short': 'DM', 'bins': [100, 300, 500, 750, 1000, 1250, 1500, 1750, 2000]},
     'width_ms_fwhm'         : {'label': 'Width FWHM (ms)', 'short': 'Width', 'bins': [1, 1.4, 2, 3, 4.5, 7, 10, 14, 20]},
     'bandwidth_mhz_fwhm'    : {'label': 'Bandwidth FWHM (MHz)', 'short': 'Bandwidth', 'bins': [50, 70, 95, 130, 180, 240, 320, 410, 500]},
-    'scattering_ms_at_1ghz' : {'label': 'Scattering tau at 1 GHz (ms)', 'short': 'Scattering', 'bins': [0, 1e-9, 0.07, 0.16, 0.36, 0.83, 1.9, 4.4, 10], 'labels': ['0', '0.03-0.07', '0.07-0.16', '0.16-0.36', '0.36-0.83', '0.83-1.9', '1.9-4.4', '4.4-10']},
+    'scattering_ms_at_1ghz' : {
+        'label': 'Scattering tau at 1 GHz (ms)', 'short': 'Scattering',
+        'bins': [0, 1e-9, 0.07, 0.16, 0.36, 0.83, 1.9, 4.4, 10],
+        'labels': ['0', '0.03-0.07', '0.07-0.16', '0.16-0.36', '0.36-0.83', '0.83-1.9', '1.9-4.4', '4.4-10'],
+    },
     'center_freq_mhz'       : {'label': 'Center frequency (MHz)', 'short': 'Center freq.', 'bins': None},
 }
 MAKO_LIKE = LinearSegmentedColormap.from_list('mako_like', ['#0B0405', '#221150', '#352A87', '#276B8E', '#1F9E89', '#79D2A6', '#DEF5E5'])
@@ -211,7 +215,10 @@ def plot_parameter_cells(parameter, spec, cells, out_dir, threshold=None):
             clean_axes(ax)
             fig.colorbar(image, ax=ax, fraction=0.046, pad=0.025).ax.set_ylabel(cbar_label)
 
-        title = f"PRESTO {quant}: source recovery over S/N and {spec['short']}" if threshold is None else f"PRESTO {quant}: sigma >= {threshold:g}, S/N vs {spec['short']}"
+        title = (
+            f"PRESTO {quant}: source recovery over S/N and {spec['short']}" if threshold is None
+            else f"PRESTO {quant}: sigma >= {threshold:g}, S/N vs {spec['short']}"
+        )
         fig.suptitle(title, fontsize=12.5, y=0.98)
         fig.tight_layout(rect=[0, 0, 1, 0.93])
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -238,7 +245,10 @@ def plot_snr_rows(snr_rows, out_dir, threshold=None):
         ax.legend(frameon=False)
         clean_axes(ax)
 
-    title = 'PRESTO blind-search source-level performance versus fluence S/N' if threshold is None else f'PRESTO blind-search performance, sigma >= {threshold:g}'
+    title = (
+        'PRESTO blind-search source-level performance versus fluence S/N' if threshold is None
+        else f'PRESTO blind-search performance, sigma >= {threshold:g}'
+    )
     fig.suptitle(title, fontsize=12.5, y=0.98)
     fig.tight_layout(rect=[0, 0, 1, 0.93])
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -229,7 +229,12 @@ def build_search_cmd(args, dirs, batch, quantization, common_search_args):
 
     run_label = f'{batch.label}_{quantization}'
 
-    return [args.python, str(HERE / 'launch_search.py'), '--data-path', str(quantization_dir(batch, quantization)), '--output-root', str(dirs.search / run_label), '--run-label', run_label, *common_search_args]
+    return [
+        args.python, str(HERE / 'launch_search.py'),
+        '--data-path', str(quantization_dir(batch, quantization)),
+        '--output-root', str(dirs.search / run_label),
+        '--run-label', run_label, *common_search_args,
+    ]
 
 
 # 构造单量化评估命令
@@ -274,7 +279,10 @@ def maybe_start_more_searches(args, dirs, state, common_search_args):
         run_label    = f'{state.batch.label}_{quantization}'
         cmd          = build_search_cmd(args, dirs, state.batch, quantization, common_search_args)
         running      = start_command(f'{run_label}_search', state.batch.index, 'search', cmd, HERE, dirs.logs / f'{run_label}_search.log')
-        append_jsonl(dirs.status, {'event': 'start_search', 'batch': state.batch.index, 'label': state.batch.label, 'quantization': quantization, 'pid': running.process.pid, 'time': time.time()})
+        append_jsonl(dirs.status, {
+            'event': 'start_search', 'batch': state.batch.index, 'label': state.batch.label, 'quantization': quantization,
+            'pid': running.process.pid, 'time': time.time(),
+        })
         state.running.append((quantization, running))
 
 
@@ -295,7 +303,10 @@ def poll_search_state(args, dirs, state, common_search_args):
     for quantization, running in list(state.running):
         if running.process.poll() is None: continue
         elapsed = finish_command(running)
-        append_jsonl(dirs.status, {'event': 'done_search', 'batch': state.batch.index, 'label': state.batch.label, 'quantization': quantization, 'seconds': elapsed, 'time': time.time()})
+        append_jsonl(dirs.status, {
+            'event': 'done_search', 'batch': state.batch.index, 'label': state.batch.label, 'quantization': quantization,
+            'seconds': elapsed, 'time': time.time(),
+        })
         state.running.remove((quantization, running))
         progressed = True
     maybe_start_more_searches(args, dirs, state, common_search_args)
@@ -310,7 +321,10 @@ def analyze_and_cleanup_batch(args, dirs, batch):
         run_label = f'{batch.label}_{quantization}'
         append_jsonl(dirs.status, {'event': 'start_analyze', 'batch': batch.index, 'label': batch.label, 'quantization': quantization, 'time': time.time()})
         elapsed = run_command(build_analyze_cmd(args, dirs, batch, quantization), HERE, dirs.logs / f'{run_label}_analyze.log', dry_run=False)
-        append_jsonl(dirs.status, {'event': 'done_analyze', 'batch': batch.index, 'label': batch.label, 'quantization': quantization, 'seconds': elapsed, 'time': time.time()})
+        append_jsonl(dirs.status, {
+            'event': 'done_analyze', 'batch': batch.index, 'label': batch.label, 'quantization': quantization,
+            'seconds': elapsed, 'time': time.time(),
+        })
 
     if not args.keep_injected_fits and not args.search_only:
         remove_injected_fits_dir(batch.raw8_dir)
@@ -470,14 +484,23 @@ def run_campaign(args):
     if args.generate_only and args.search_only: errors.append('--generate-only 与 --search-only 互斥')
     if args.search_only and args.overwrite: errors.append('--search-only 不能与 --overwrite 同时使用，请改用 --overwrite-search')
     if args.search_file_first > args.search_file_last or args.inject_file_first > args.inject_file_last: errors.append('文件起止编号无效')
-    if not (args.search_file_first <= args.inject_file_first <= args.inject_file_last <= args.search_file_last): errors.append(f'注入窗口 {args.inject_file_first}-{args.inject_file_last} 须在搜索窗口 {args.search_file_first}-{args.search_file_last} 内')
-    if min(args.inject_workers, args.inject_io_workers, args.parallel_injection_batches, args.gpu_num, args.search_cpu_threads) < 1: errors.append('并行度与 GPU 数必须 >= 1')
+    if not (args.search_file_first <= args.inject_file_first <= args.inject_file_last <= args.search_file_last):
+        errors.append(f'注入窗口 {args.inject_file_first}-{args.inject_file_last} 须在搜索窗口 {args.search_file_first}-{args.search_file_last} 内')
+    if min(
+        args.inject_workers, args.inject_io_workers, args.parallel_injection_batches,
+        args.gpu_num, args.search_cpu_threads,
+    ) < 1:
+        errors.append('并行度与 GPU 数必须 >= 1')
     if args.poll_seconds < 1.0: errors.append('--poll-seconds 必须 >= 1')
     if errors: raise SystemExit('；'.join(errors))
 
     # 2. 初始化目录布局与覆盖策略
     root = args.work_root / args.run_label
-    dirs = CampaignDirs(root=root, sim=args.sim_root, search=root / 'search', analysis=root / 'analysis', truth=args.truth_root, logs=root / 'logs', aggregate=root / 'aggregate', status=root / 'campaign_status.jsonl')
+    dirs = CampaignDirs(
+        root=root, sim=args.sim_root, search=root / 'search',
+        analysis=root / 'analysis', truth=args.truth_root, logs=root / 'logs',
+        aggregate=root / 'aggregate', status=root / 'campaign_status.jsonl',
+    )
     if args.search_only:
         if not dirs.root.exists() and not args.dry_run: raise SystemExit(f'目录不存在，请先执行 --generate-only：{dirs.root}')
         if args.overwrite_search and not args.dry_run:
@@ -488,10 +511,22 @@ def run_campaign(args):
         if dirs.root.exists() and not args.dry_run: raise SystemExit(f'目录已存在：{dirs.root}；传入 --overwrite 或更换 --run-label')
 
     write_campaign_config(args, dirs, filename='search_config.json' if args.search_only else 'campaign_config.json')
-    batches            = [BatchPaths(index=i, label=f'{args.run_label}_b{i:02d}', seed=args.seed + i, raw8_dir=dirs.sim / f'{args.run_label}_b{i:02d}_raw8', packed2_dir=dirs.sim / f'{args.run_label}_b{i:02d}_packed2') for i in range(args.batches)]
+    batches            = [BatchPaths(
+        index=i, label=f'{args.run_label}_b{i:02d}', seed=args.seed + i,
+        raw8_dir=dirs.sim / f'{args.run_label}_b{i:02d}_raw8',
+        packed2_dir=dirs.sim / f'{args.run_label}_b{i:02d}_packed2',
+    ) for i in range(args.batches)]
     common_search_args = build_common_search_args(args)
     mode               = 'generate-only' if args.generate_only else 'search-only' if args.search_only else 'pipeline'
-    print(f'[config] mode={mode} batches={args.batches} count_per_batch={args.count_per_batch} search_files={args.search_file_first}-{args.search_file_last} inject_files={args.inject_file_first}-{args.inject_file_last} sim_root={dirs.sim} truth_root={dirs.truth} parallel_injections={args.parallel_injection_batches} parallel_quant_search={args.parallel_quantization_searches} gpu_num={args.gpu_num} gpu_ids={args.gpu_ids}', flush=True)
+    print(
+        f'[config] mode={mode} batches={args.batches} count_per_batch={args.count_per_batch} '
+        f'search_files={args.search_file_first}-{args.search_file_last} inject_files={args.inject_file_first}-{args.inject_file_last} '
+        f'sim_root={dirs.sim} truth_root={dirs.truth} '
+        f'parallel_injections={args.parallel_injection_batches} '
+        f'parallel_quant_search={args.parallel_quantization_searches} '
+        f'gpu_num={args.gpu_num} gpu_ids={args.gpu_ids}',
+        flush=True,
+    )
 
     # 3. 按模式分发执行
     if args.dry_run:

@@ -134,7 +134,10 @@ def process_one_fits(args):
 
         if not images_blocks: return file_path, None, None, None, None, None
 
-        return file_path, np.concatenate(images_blocks).astype(np.float32, copy=False), np.vstack(names_blocks), np.vstack(down_blocks), np.vstack(index_blocks), None
+        return (
+            file_path, np.concatenate(images_blocks).astype(np.float32, copy=False),
+            np.vstack(names_blocks), np.vstack(down_blocks), np.vstack(index_blocks), None,
+        )
     except Exception as error:
         return file_path, None, None, None, None, repr(error)
 
@@ -142,7 +145,11 @@ def process_one_fits(args):
 # 在新建的 HDF5 文件中初始化可扩展的 4 个核心数据集
 def create_h5_datasets(h5_file):
 
-    h5_file.create_dataset('images', shape=(0, IMAGE_SIZE, IMAGE_SIZE), maxshape=(None, IMAGE_SIZE, IMAGE_SIZE), dtype=np.float32, chunks=(1, IMAGE_SIZE, IMAGE_SIZE), compression='gzip', compression_opts=4, shuffle=True)
+    h5_file.create_dataset(
+        'images', shape=(0, IMAGE_SIZE, IMAGE_SIZE), maxshape=(None, IMAGE_SIZE, IMAGE_SIZE),
+        dtype=np.float32, chunks=(1, IMAGE_SIZE, IMAGE_SIZE),
+        compression='gzip', compression_opts=4, shuffle=True,
+    )
     h5_file.create_dataset('names', shape=(0, 1), maxshape=(None, 1), dtype=h5py.string_dtype(encoding='utf-8'), chunks=(1024, 1))
     for name in ('down_time', 'slice_idx'):
         h5_file.create_dataset(name, shape=(0, 1), maxshape=(None, 1), dtype=np.int32, chunks=(1024, 1))
@@ -237,7 +244,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     # 2. 执行转换并打印摘要
-    output_path, used_factors, worker_count = build_h5_from_fits_paths(args.fits_paths, out_h5_path=args.output, down_time_list=args.down_times, num_workers=args.num_workers)
+    output_path, used_factors, worker_count = build_h5_from_fits_paths(
+        args.fits_paths, out_h5_path=args.output,
+        down_time_list=args.down_times, num_workers=args.num_workers,
+    )
     print(f'Saved: {output_path}')
     print(f'down_time_list: {used_factors.tolist()}')
     print(f'num_workers: {worker_count}')

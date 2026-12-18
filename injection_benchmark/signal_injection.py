@@ -41,7 +41,9 @@ def spectral_envelope(freqs_mhz, center_mhz, bandwidth_mhz, ripple_count=0.0, ri
     envelope   = np.exp(-0.5 * np.square((freqs - float(center_mhz)) / sigma_freq))
     if ripple_depth > 0.0 and ripple_count > 0.0 and freqs.size > 1:
         span       = max(float(freqs[-1] - freqs[0]), 1e-6)
-        modulation = (1.0 + float(ripple_depth) * np.cos(2.0 * math.pi * float(ripple_count) * (freqs - float(freqs[0])) / span + float(ripple_phase))) / (1.0 + float(ripple_depth))
+        modulation = (1.0 + float(ripple_depth) * np.cos(
+            2.0 * math.pi * float(ripple_count) * (freqs - float(freqs[0])) / span + float(ripple_phase
+        ))) / (1.0 + float(ripple_depth))
         envelope   = envelope * modulation
 
     return envelope
@@ -103,7 +105,10 @@ def template_l2_norm(freq_envelope, sigma_time_samples, tau_samples):
 def burst_l2_norm(burst, freqs_mhz, dt):
 
     freqs      = np.asarray(freqs_mhz, dtype=np.float64)
-    envelope   = spectral_envelope(freqs, burst['center_freq_mhz'], burst['bandwidth_mhz_fwhm'], burst.get('scint_ripples', 0.0), burst.get('scint_phase', 0.0), burst.get('scint_depth', 0.0))
+    envelope   = spectral_envelope(
+        freqs, burst['center_freq_mhz'], burst['bandwidth_mhz_fwhm'],
+        burst.get('scint_ripples', 0.0), burst.get('scint_phase', 0.0), burst.get('scint_depth', 0.0),
+    )
     tau_bins   = scatter_time_ms(burst.get('scattering_ms_at_1ghz', 0.0), freqs) / (1000.0 * dt)
     components = normalize_components(burst)
     if len(components) == 1:
@@ -159,7 +164,10 @@ def accumulate_burst_signal(accumulated, win_start, burst, freqs_mhz, dt, chan_s
     f_max      = float(freqs[-1])
     win_len    = int(accumulated.shape[0])
     nchan      = len(freqs)
-    envelope   = spectral_envelope(freqs, burst['center_freq_mhz'], burst['bandwidth_mhz_fwhm'], burst.get('scint_ripples', 0.0), burst.get('scint_phase', 0.0), burst.get('scint_depth', 0.0))
+    envelope   = spectral_envelope(
+        freqs, burst['center_freq_mhz'], burst['bandwidth_mhz_fwhm'],
+        burst.get('scint_ripples', 0.0), burst.get('scint_phase', 0.0), burst.get('scint_depth', 0.0),
+    )
     scale_host = envelope * (cp.asnumpy(chan_scale) if use_gpu and isinstance(chan_scale, cp.ndarray) else np.asarray(chan_scale, dtype=np.float64))
     tau_all    = scatter_time_ms(burst.get('scattering_ms_at_1ghz', 0.0), freqs) / (1000.0 * dt)
     delays     = DISPERSION_CONSTANT * float(burst['dm_pc_cm3']) * (freqs ** -2 - f_max ** -2) / dt

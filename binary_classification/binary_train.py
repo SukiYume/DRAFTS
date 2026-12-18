@@ -184,10 +184,16 @@ def train(args):
     loader_kw        = dict(num_workers=args.num_workers, pin_memory=torch.cuda.is_available(), persistent_workers=args.num_workers > 0)
     train_loader     = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=train_sampler is None, sampler=train_sampler, drop_last=True, **loader_kw)
     val_loader       = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, sampler=val_sampler, **loader_kw)
-    val_eval_loader  = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=torch.cuda.is_available()) if rank == 0 else None
+    val_eval_loader  = DataLoader(
+        val_dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=torch.cuda.is_available(),
+    ) if rank == 0 else None
 
     # 3. 构建模型、EMA、优化器与按步余弦调度器
-    model = build_binary_model(model_type=args.model_type, model_name=args.model_name, num_classes=args.num_classes, pretrained=args.pretrained, dropout=args.dropout).to(device)
+    model = build_binary_model(
+        model_type=args.model_type, model_name=args.model_name, num_classes=args.num_classes,
+        pretrained=args.pretrained, dropout=args.dropout,
+    ).to(device)
     if world_size > 1: model = DDP(model, device_ids=[local_rank] if device.type == 'cuda' else None)
     if args.finetune:
         state = torch.load(args.finetune, map_location=device)
@@ -198,7 +204,11 @@ def train(args):
     criterion       = torch.nn.CrossEntropyLoss()
     optimizer       = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, eps=args.eps)
     steps_per_epoch = max(len(train_loader), 1)
-    scheduler       = CosineLRScheduler(optimizer, t_initial=args.epochs * steps_per_epoch, lr_min=args.lr_min, warmup_t=args.warmup_epochs * steps_per_epoch, warmup_lr_init=args.warmup_lr, t_in_epochs=False, cycle_limit=1)
+    scheduler       = CosineLRScheduler(
+        optimizer, t_initial=args.epochs * steps_per_epoch, lr_min=args.lr_min,
+        warmup_t=args.warmup_epochs * steps_per_epoch, warmup_lr_init=args.warmup_lr,
+        t_in_epochs=False, cycle_limit=1,
+    )
     scheduler.step_update(0)
     amp_enabled     = args.amp and device.type == 'cuda'
     scaler          = GradScaler('cuda', enabled=amp_enabled)
@@ -227,8 +237,18 @@ def train(args):
         if rank == 0: print(f"\n{'=' * 80}\n  Epoch {epoch + 1}/{args.epochs}  |  LR {epoch_lr:.6e}\n{'=' * 80}")
 
         # 5.1 训练与原模型验证
-        train_m, global_step = run_epoch(model, train_loader, criterion, optimizer, scaler, device, amp_enabled, True, rank, world_size, args, scheduler=scheduler, global_step=global_step, ema=ema)
-        val_m, global_step   = run_epoch(model, val_loader, criterion, optimizer, scaler, device, amp_enabled, False, rank, world_size, args, global_step=global_step)
+        train_m, global_step = run_epoch(
+            model, train_loader, criterion,
+            optimizer, scaler, device, amp_enabled,
+            True, rank, world_size,
+            args, scheduler=scheduler, global_step=global_step, ema=ema,
+        )
+        val_m, global_step   = run_epoch(
+            model, val_loader, criterion,
+            optimizer, scaler, device, amp_enabled,
+            False, rank, world_size,
+            args, global_step=global_step,
+        )
         if rank != 0:
             sync_barrier(local_rank)
             continue

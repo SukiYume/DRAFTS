@@ -12,7 +12,12 @@ from pathlib import Path
 
 from search_utils import FLUENCE_SNR_BINS, bin_index, candidate_key, event_matches_truth, nearest_truth, param_specs_for_truth, truth_key
 
-TRUTH_FIELDS = ['injection_id', 'quantization', 'batch', 'output_file_stem', 'highest_freq_toa_file_raw_sample', 'time_reso_seconds', 'fluence_snr', 'dm_pc_cm3', 'width_ms_fwhm', 'bandwidth_mhz_fwhm', 'scattering_ms_at_1ghz', 'center_freq_mhz']
+TRUTH_FIELDS = [
+    'injection_id', 'quantization', 'batch', 'output_file_stem',
+    'highest_freq_toa_file_raw_sample', 'time_reso_seconds',
+    'fluence_snr', 'dm_pc_cm3', 'width_ms_fwhm', 'bandwidth_mhz_fwhm',
+    'scattering_ms_at_1ghz', 'center_freq_mhz',
+]
 EVENT_FIELDS = ['event_id', 'quantization', 'batch', 'file_stem', 'sigma', 'sigma_centi', 'dm_pc_cm3', 'sample', 'event_size', 'downfact', 'dt_seconds']
 
 
@@ -68,7 +73,10 @@ def run_export(args):
     fp_without_truth = 0
     started          = time.time()
 
-    with (result_root / 'aggregate' / 'all_events.csv').open('r', encoding='utf-8', newline='') as src, gzip.open(output_dir / 'near_truth_events.csv.gz', 'wt', encoding='utf-8', newline='') as near_handle:
+    with (
+        (result_root / 'aggregate' / 'all_events.csv').open('r', encoding='utf-8', newline='') as src,
+        gzip.open(output_dir / 'near_truth_events.csv.gz', 'wt', encoding='utf-8', newline='') as near_handle,
+    ):
         reader      = csv.DictReader(src)
         near_writer = csv.DictWriter(near_handle, fieldnames=EVENT_FIELDS)
         near_writer.writeheader()
@@ -76,7 +84,10 @@ def run_export(args):
             events_total += 1
             local_truth   = truth_by_key.get(candidate_key(event), [])
             sig           = sigma_centi(event['sigma'])
-            near          = bool(local_truth) and any(event_matches_truth(event, row, args.source_dm_tolerance, args.source_time_tolerance_ms) for row in local_truth)
+            near          = bool(local_truth) and any(
+                event_matches_truth(event, row, args.source_dm_tolerance, args.source_time_tolerance_ms)
+                for row in local_truth
+            )
             if near:
                 near_total        += 1
                 out                = {field: event.get(field, '') for field in EVENT_FIELDS}
@@ -97,7 +108,10 @@ def run_export(args):
 
             if events_total % args.progress_every == 0:
                 elapsed = max(time.time() - started, 1e-6)
-                print(json.dumps({'events': events_total, 'near': near_total, 'fp': fp_total, 'events_per_second': events_total / elapsed}, sort_keys=True), flush=True)
+                print(json.dumps({
+                    'events': events_total, 'near': near_total, 'fp': fp_total,
+                    'events_per_second': events_total / elapsed,
+                }, sort_keys=True), flush=True)
 
     # 3. 写出误报直方图与元数据
     with (output_dir / 'fp_total_hist.csv').open('w', encoding='utf-8', newline='') as handle:
@@ -110,7 +124,10 @@ def run_export(args):
         writer = csv.DictWriter(handle, fieldnames=['parameter', 'quantization', 'sigma_centi', 'fluence_snr_bin', 'param_bin', 'count'])
         writer.writeheader()
         for (parameter, quant, sig, fluence_snr_bin, param_bin), count in sorted(fp_cell_hist.items()):
-            writer.writerow({'parameter': parameter, 'quantization': quant, 'sigma_centi': sig, 'fluence_snr_bin': fluence_snr_bin, 'param_bin': param_bin, 'count': count})
+            writer.writerow({
+                'parameter': parameter, 'quantization': quant, 'sigma_centi': sig,
+                'fluence_snr_bin': fluence_snr_bin, 'param_bin': param_bin, 'count': count,
+            })
 
     metadata = {
         'result_root'                               : str(result_root),
@@ -123,7 +140,10 @@ def run_export(args):
         'source_time_tolerance_ms'                  : args.source_time_tolerance_ms,
         'fluence_snr_bins'                          : FLUENCE_SNR_BINS,
         'param_specs'                               : specs,
-        'created_files'                             : ['truth_slim.csv.gz', 'near_truth_events.csv.gz', 'fp_total_hist.csv', 'fp_cell_hist.csv', 'metadata.json'],
+        'created_files'                             : [
+            'truth_slim.csv.gz', 'near_truth_events.csv.gz',
+            'fp_total_hist.csv', 'fp_cell_hist.csv', 'metadata.json',
+        ],
     }
     (output_dir / 'metadata.json').write_text(json.dumps(metadata, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     print(json.dumps(metadata, indent=2, sort_keys=True), flush=True)

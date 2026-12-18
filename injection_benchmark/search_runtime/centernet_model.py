@@ -22,7 +22,11 @@ CONVNEXT_BACKBONES = {
 # 把 3 通道卷积换成参数相同的单通道卷积，权重取 RGB 三通道均值
 def convert_to_grayscale(conv):
 
-    new_conv = nn.Conv2d(1, conv.out_channels, conv.kernel_size, conv.stride, conv.padding, conv.dilation, conv.groups, bias=conv.bias is not None, padding_mode=conv.padding_mode)
+    new_conv = nn.Conv2d(
+        1, conv.out_channels,
+        conv.kernel_size, conv.stride, conv.padding, conv.dilation, conv.groups,
+        bias=conv.bias is not None, padding_mode=conv.padding_mode,
+    )
     with torch.no_grad():
         new_conv.weight.copy_(conv.weight.mean(dim=1, keepdim=True))
         if conv.bias is not None: new_conv.bias.copy_(conv.bias)
@@ -36,7 +40,10 @@ class ConvBNAct(nn.Module):
     def __init__(self, in_ch, out_ch, kernel=3, stride=1):
 
         super().__init__()
-        self.block = nn.Sequential(nn.Conv2d(in_ch, out_ch, kernel, stride=stride, padding=kernel // 2, bias=False), nn.BatchNorm2d(out_ch), nn.SiLU(inplace=True))
+        self.block = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel, stride=stride, padding=kernel // 2, bias=False),
+            nn.BatchNorm2d(out_ch), nn.SiLU(inplace=True),
+        )
 
     def forward(self, x):
 

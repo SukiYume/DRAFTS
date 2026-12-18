@@ -107,7 +107,10 @@ def run_extract(args):
 
     # 2. 加载数据与 VAE 权重
     dataset = H5RadioDataset(args.h5_path)
-    loader  = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=device.type == 'cuda', persistent_workers=args.num_workers > 0)
+    loader  = DataLoader(
+        dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=device.type == 'cuda', persistent_workers=args.num_workers > 0,
+    )
     print(f'Samples: {len(dataset)}')
 
     model = VariationalRadioAutoencoder(pretrained=False, latent_ch=args.latent_dim, encoder_name=args.encoder)

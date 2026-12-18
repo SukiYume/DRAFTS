@@ -101,7 +101,11 @@ def plot_results(scores, threshold, output_dir):
 
 
 # 绘制分数最高的 top_n 个样本的输入、目标、重建与绝对差值图
-def plot_top_anomalies(model, h5_path, scores, input_indices, target_indices, names, down_times, slice_indices, top_n, output_dir, device, use_vae=False, use_pred=False):
+def plot_top_anomalies(
+    model, h5_path, scores,
+    input_indices, target_indices, names, down_times, slice_indices,
+    top_n, output_dir, device, use_vae=False, use_pred=False,
+):
 
     model.eval()
     ranked_positions = np.argsort(scores)[::-1][:top_n]
@@ -175,7 +179,10 @@ def run_pipeline(args):
     else:
         print('\n[1/4] Converting FITS inputs to HDF5')
         factors       = args.down_times or list(DEFAULT_DOWN_TIMES)
-        h5_path, _, _ = build_h5_from_fits_paths([args.fits_dir], out_h5_path=output_dir / 'input_data.h5', down_time_list=factors, num_workers=args.num_workers or 1)
+        h5_path, _, _ = build_h5_from_fits_paths(
+            [args.fits_dir], out_h5_path=output_dir / 'input_data.h5',
+            down_time_list=factors, num_workers=args.num_workers or 1,
+        )
 
     if args.pred:
         dataset        = H5PairDataset(h5_path, down_time_list=args.down_times)
@@ -206,7 +213,10 @@ def run_pipeline(args):
     print(f'Model: {mode} + {args.encoder.upper()}')
 
     # 4. 批量计算异常分数并关联 HDF5 元数据
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=device.type == 'cuda', persistent_workers=args.num_workers > 0)
+    loader = DataLoader(
+        dataset, batch_size=args.batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=device.type == 'cuda', persistent_workers=args.num_workers > 0,
+    )
     print('\n[3/4] Computing anomaly scores')
     results = run_inference(model, loader, device, use_vae=use_vae, use_pred=args.pred, beta=args.kl_weight)
     scores  = results['scores']
@@ -258,7 +268,11 @@ def run_pipeline(args):
     if args.plot_anomalies:
         anomaly_dir = output_dir / 'anomaly_images'
         anomaly_dir.mkdir()
-        plot_top_anomalies(model, h5_path, scores, input_indices, target_indices, names, down_times, slice_indices, args.top_n, anomaly_dir, device, use_vae=use_vae, use_pred=args.pred)
+        plot_top_anomalies(
+            model, h5_path, scores,
+            input_indices, target_indices, names, down_times, slice_indices,
+            args.top_n, anomaly_dir, device, use_vae=use_vae, use_pred=args.pred,
+        )
 
     print('\nHighest scores:')
     for rank, position in enumerate(ranked_positions[:10], start=1):

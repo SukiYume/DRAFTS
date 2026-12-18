@@ -23,7 +23,11 @@ DEFAULT_SUBMIT_DELAY_S  = 2.0
 def run_section(script_path, section):
 
     try:
-        process = subprocess.Popen([sys.executable, '-u', script_path, section], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')
+        process = subprocess.Popen(
+            [sys.executable, '-u', script_path, section],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding='utf-8', errors='replace',
+        )
     except OSError as exc:
         print(f'[section {section}] Launch failed: {exc}', flush=True)
         return 1
@@ -233,7 +237,14 @@ if __name__ == '__main__':
             sections = tuple(range(first, first + base + int(slot_index < extra)))
             first   += len(sections)
             pbs_path = pbs_dir / f'{args.job_name}-node-{node:02d}-section-{section_tag(sections, section_width)}.pbs'
-            pbs_path.write_text(render_pbs_script(root_path, entry, pbs_dir, node, sections, section_width, args.job_name, args.conda_env, args.threads, args.workers_per_gpu), encoding='utf-8', newline='\n')
+            pbs_path.write_text(
+                render_pbs_script(
+                    root_path, entry, pbs_dir,
+                    node, sections, section_width,
+                    args.job_name, args.conda_env, args.threads, args.workers_per_gpu,
+                ),
+                encoding='utf-8', newline='\n',
+            )
             jobs.append((node, sections, pbs_path))
     except (FileNotFoundError, OSError, ValueError) as exc:
         print(f'[ERROR] {exc}', file=sys.stderr)

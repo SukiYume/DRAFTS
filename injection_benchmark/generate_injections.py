@@ -227,7 +227,10 @@ def sample_parameter_rows(args, rng, scattering_ref_freq_mhz):
         if row[4] < args.scatter_zero_fraction:
             scattering_1ghz_ms = 0.0
         else:
-            scattering_1ghz_ms = log_uniform(args.scatter_ms_range[0], args.scatter_ms_range[1], (row[4] - args.scatter_zero_fraction) / max(1.0 - args.scatter_zero_fraction, 1e-6))
+            scattering_1ghz_ms = log_uniform(
+                args.scatter_ms_range[0], args.scatter_ms_range[1],
+                (row[4] - args.scatter_zero_fraction) / max(1.0 - args.scatter_zero_fraction, 1e-6),
+            )
         scattering_high_ms = float(scatter_time_ms(scattering_1ghz_ms, scattering_ref_freq_mhz))
         components         = sample_components(width_ms, args.subpulse_prob, rng)
         has_scint          = args.scint_prob > 0.0 and rng.random() < args.scint_prob
@@ -315,7 +318,10 @@ def build_truth_rows(args, files, meta):
     params                    = sample_parameter_rows(args, rng, freq_max)
     total_samples             = len(files) * meta['samples_per_file']
     inject_start, inject_stop = injection_sample_window(args, files, meta)
-    toas                      = choose_toas(params, total_samples, freqs, meta['time_reso_seconds'], rng, allowed_start_sample=inject_start, allowed_stop_sample=inject_stop)
+    toas                      = choose_toas(
+        params, total_samples, freqs, meta['time_reso_seconds'], rng,
+        allowed_start_sample=inject_start, allowed_stop_sample=inject_stop,
+    )
 
     truths = []
     for index, (row, toa) in enumerate(zip(params, toas), start=1):
@@ -454,7 +460,10 @@ def add_injections_to_data(data_field, file_global_start, truths, freqs_mhz, cha
     has_signal  = False
     for truth, local_start, local_stop in windows:
         scale       = truth.per_channel_peak_snr * chan_std
-        has_signal |= accumulate_burst_signal(accumulated[local_start:local_stop], file_global_start + local_start, truth_to_burst(truth), freqs_mhz, truth.time_reso_seconds, scale)
+        has_signal |= accumulate_burst_signal(
+            accumulated[local_start:local_stop], file_global_start + local_start,
+            truth_to_burst(truth), freqs_mhz, truth.time_reso_seconds, scale,
+        )
 
     merged_windows = []
     if has_signal:
@@ -489,7 +498,10 @@ def add_injections_to_table_rows(table_data, file_global_start, truths, freqs_mh
             if intersect_stop > intersect_start:
                 rel_slice   = slice(intersect_start - block_file_start, intersect_stop - block_file_start)
                 scale       = truth.per_channel_peak_snr * chan_std
-                has_signal |= accumulate_burst_signal(accumulated[rel_slice], file_global_start + intersect_start, truth_to_burst(truth), freqs_mhz, truth.time_reso_seconds, scale)
+                has_signal |= accumulate_burst_signal(
+                    accumulated[rel_slice], file_global_start + intersect_start,
+                    truth_to_burst(truth), freqs_mhz, truth.time_reso_seconds, scale,
+                )
 
         if not has_signal: continue
         block_tpf = block.reshape(block_time, npol, nchan)
@@ -726,10 +738,14 @@ def run_generate(args):
     errors = []
     if args.file_first > args.file_last: errors.append('--file-first 不能大于 --file-last')
     if args.inject_file_first > args.inject_file_last: errors.append('--inject-file-first 不能大于 --inject-file-last')
-    if not (args.file_first <= args.inject_file_first <= args.inject_file_last <= args.file_last): errors.append(f'注入窗口 {args.inject_file_first}-{args.inject_file_last} 须落在搜索窗口 {args.file_first}-{args.file_last} 内')
+    if not (args.file_first <= args.inject_file_first <= args.inject_file_last <= args.file_last):
+        errors.append(f'注入窗口 {args.inject_file_first}-{args.inject_file_last} 须落在搜索窗口 {args.file_first}-{args.file_last} 内')
     if args.workers < 1 or args.io_workers < 1: errors.append('--workers 与 --io-workers 必须 >= 1')
     if args.packed2_only and args.no_packed2: errors.append('--packed2-only 与 --no-packed2 互斥')
-    for label, pair in (('dm-range', args.dm_range), ('snr-range', args.snr_range), ('width-ms-range', args.width_ms_range), ('bandwidth-mhz-range', args.bandwidth_mhz_range), ('scatter-ms-range', args.scatter_ms_range)):
+    for label, pair in (
+        ('dm-range', args.dm_range), ('snr-range', args.snr_range), ('width-ms-range', args.width_ms_range),
+        ('bandwidth-mhz-range', args.bandwidth_mhz_range), ('scatter-ms-range', args.scatter_ms_range),
+    ):
         if not np.isfinite(pair).all() or not 0.0 < pair[0] < pair[1]: errors.append(f'--{label} 须为有限正数且下限小于上限，当前 {pair}')
     if not 0.0 <= args.scatter_zero_fraction < 1.0: errors.append(f'--scatter-zero-fraction 须在 [0, 1) 内，当前 {args.scatter_zero_fraction}')
     if not (0.0 <= args.subpulse_prob <= 1.0 and 0.0 <= args.scint_prob <= 1.0): errors.append('--subpulse-prob 与 --scint-prob 须在 [0, 1] 内')
@@ -758,7 +774,12 @@ def run_generate(args):
     validate_consistent_headers(files, meta)
     truths  = build_truth_rows(args, files, meta)
     total_s = len(files) * meta['duration_per_file_s']
-    print(f"[data] files={len(files)} duration={total_s:.6f}s ({total_s / 60.0:.6f} min) samples_per_file={meta['samples_per_file']} workers={args.workers} io_workers={args.io_workers} inject_files={args.inject_file_first}-{args.inject_file_last}", flush=True)
+    print(
+        f"[data] files={len(files)} duration={total_s:.6f}s ({total_s / 60.0:.6f} min) "
+        f"samples_per_file={meta['samples_per_file']} workers={args.workers} io_workers={args.io_workers} "
+        f"inject_files={args.inject_file_first}-{args.inject_file_last}",
+        flush=True,
+    )
     print(f'[truth] sampled_injections={len(truths)} seed={args.seed}', flush=True)
     if args.dry_run:
         print(json.dumps({'preview': [asdict(truth) for truth in truths[:5]]}, indent=2, sort_keys=True), flush=True)
@@ -774,8 +795,16 @@ def run_generate(args):
     print(f'[std] using_files={len(std_files)}/{len(files)} std_workers={std_workers} samples_per_file={args.std_samples_per_file}', flush=True)
     chan_std = estimate_global_channel_std(std_files, meta, args.std_samples_per_file, std_workers)
 
-    jobs = [{'index': idx, 'total': len(files), 'source_path': str(p), 'raw_dir': str(raw_dir), 'packed_dir': str(packed_dir) if packed_dir is not None else '', 'meta': meta, 'truths': truths, 'chan_std': chan_std, 'seed': args.seed} for idx, p in enumerate(files)]
-    run_file_jobs(jobs, process_file_job, args.workers, args.io_workers, lambda r: f"[write] {r['index']:03d}/{r['total']:03d} {r['name']} overlapping_injections={r['overlapping_injections']}")
+    jobs = [{
+        'index': idx, 'total': len(files),
+        'source_path': str(p), 'raw_dir': str(raw_dir), 'packed_dir': str(packed_dir) if packed_dir is not None else '',
+        'meta': meta, 'truths': truths,
+        'chan_std': chan_std, 'seed': args.seed,
+    } for idx, p in enumerate(files)]
+    run_file_jobs(
+        jobs, process_file_job, args.workers, args.io_workers,
+        lambda r: f"[write] {r['index']:03d}/{r['total']:03d} {r['name']} overlapping_injections={r['overlapping_injections']}",
+    )
     print(f'[done] raw8={raw_dir}', flush=True)
     if packed_dir is not None: print(f'[done] packed2={packed_dir}', flush=True)
 

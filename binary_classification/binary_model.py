@@ -25,7 +25,11 @@ CONVNEXT_MODELS = {
 # 把 3 通道卷积换成参数相同的单通道卷积，权重取 RGB 三通道均值
 def convert_to_grayscale(conv):
 
-    new_conv = torch.nn.Conv2d(1, conv.out_channels, conv.kernel_size, conv.stride, conv.padding, conv.dilation, conv.groups, bias=conv.bias is not None, padding_mode=conv.padding_mode)
+    new_conv = torch.nn.Conv2d(
+        1, conv.out_channels, conv.kernel_size,
+        conv.stride, conv.padding, conv.dilation, conv.groups,
+        bias=conv.bias is not None, padding_mode=conv.padding_mode,
+    )
     with torch.no_grad():
         new_conv.weight.copy_(conv.weight.mean(dim=1, keepdim=True))
         if conv.bias is not None: new_conv.bias.copy_(conv.bias)

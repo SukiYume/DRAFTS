@@ -48,7 +48,12 @@ if __name__ == '__main__':
         for path, count in zip(paths, manifest['shards']):
             with h5py.File(path, 'r') as source:
                 frames = source['images']
-                if frames.shape != (count, 512, 512) or frames.dtype != images.dtype or frames.chunks != images.chunks or frames.compression != 'gzip' or frames.compression_opts != 1: raise ValueError(f'分片图像格式不符 {path}')
+                if (
+                    frames.shape != (count, 512, 512) or frames.dtype != images.dtype
+                    or frames.chunks != images.chunks
+                    or frames.compression != 'gzip' or frames.compression_opts != 1
+                ):
+                    raise ValueError(f'分片图像格式不符 {path}')
                 for index in range(count):
                     mask, data = frames.id.read_direct_chunk((index, 0, 0))
                     images.id.write_direct_chunk((offset + index, 0, 0), data, filter_mask=mask)

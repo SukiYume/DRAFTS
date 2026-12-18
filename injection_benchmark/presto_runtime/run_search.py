@@ -20,7 +20,12 @@ BENCHMARK_DIR = Path(__file__).resolve().parent.parent
 if str(BENCHMARK_DIR) not in sys.path: sys.path.insert(0, str(BENCHMARK_DIR))
 
 from matching import maximum_cardinality_min_cost_matching
-from search_utils import FLUENCE_SNR_BINS, QUANTIZATIONS, bin_index, candidate_key, event_ddm, event_dt_ms, event_matches_truth, nearest_truth_with_distance, param_specs_for_truth, plot_parameter_cells, plot_snr_rows, truth_key, write_csv
+from search_utils import (
+    FLUENCE_SNR_BINS, QUANTIZATIONS,
+    bin_index, candidate_key, event_ddm, event_dt_ms,
+    event_matches_truth, nearest_truth_with_distance, param_specs_for_truth,
+    plot_parameter_cells, plot_snr_rows, truth_key, write_csv,
+)
 
 DEFAULT_RUN_LABEL    = 'injection'
 DEFAULT_BASE_ROOT    = Path(os.environ.get('INJECTION_BENCHMARK_ROOT') or BENCHMARK_DIR)
@@ -138,7 +143,13 @@ def dm_intervals(rows, args):
             lodm += numdms * args.dm_step
         return intervals
 
-    raw    = sorted((max(args.dm_min, math.floor((float(row['dm_pc_cm3']) - args.dm_window) / args.dm_step) * args.dm_step), min(args.dm_max, math.ceil((float(row['dm_pc_cm3']) + args.dm_window) / args.dm_step) * args.dm_step)) for row in rows)
+    raw    = sorted(
+        (
+            max(args.dm_min, math.floor((float(row['dm_pc_cm3']) - args.dm_window) / args.dm_step) * args.dm_step),
+            min(args.dm_max, math.ceil((float(row['dm_pc_cm3']) + args.dm_window) / args.dm_step) * args.dm_step),
+        )
+        for row in rows
+    )
     merged = []
     for lo, hi in raw:
         if not merged or lo > merged[-1][1] + args.dm_step:
@@ -382,7 +393,10 @@ def run_job(job, args_dict):
     event_path     = args.output_root / 'events' / job.quantization / f'b{job.batch:02d}' / f'{job.file_stem}.jsonl'
     status_path    = args.output_root / 'status' / job.quantization / f'b{job.batch:02d}' / f'{job.file_stem}.json'
     if event_path.exists() and status_path.exists() and not args.overwrite:
-        return {'status': 'skipped', 'quantization': job.quantization, 'batch': job.batch, 'file_stem': job.file_stem, 'candidate_path': str(candidate_path), 'event_path': str(event_path)}
+        return {
+            'status': 'skipped', 'quantization': job.quantization, 'batch': job.batch, 'file_stem': job.file_stem,
+            'candidate_path': str(candidate_path), 'event_path': str(event_path),
+        }
 
     file_token  = job.file_stem.rsplit('_', 1)[-1]
     quant_token = {'raw8': 'r8', 'packed2': 'p2'}.get(job.quantization, job.quantization[:4])
@@ -436,7 +450,11 @@ def run_job(job, args_dict):
         if not intervals:
             if args.keep_candidates: write_jsonl(candidate_path, [])
             write_jsonl(event_path, [])
-            status.update({'status': 'done', 'candidate_count': 0, 'event_count': 0, 'finished_unix': time.time(), 'elapsed_seconds': time.time() - started, 'note': 'No DM intervals for this job.'})
+            status.update({
+                'status': 'done', 'candidate_count': 0, 'event_count': 0,
+                'finished_unix': time.time(), 'elapsed_seconds': time.time() - started,
+                'note': 'No DM intervals for this job.',
+            })
             status_path.parent.mkdir(parents=True, exist_ok=True)
             status_path.write_text(json.dumps(status, indent=2, sort_keys=True) + '\n', encoding='utf-8')
             return status
@@ -445,7 +463,12 @@ def run_job(job, args_dict):
             block_prefix = work_dir / f'{job.file_stem}_dm{lodm:.2f}_n{numdms:04d}'
             cmd          = ['prepsubband', '-cuda', '0']
             if args.noclip: cmd.append('-noclip')
-            cmd.extend(['-nobary', '-numout', str(job.center_num_samples * len(job.context_fits_paths)), '-nsub', str(args.nsub), '-lodm', f'{lodm:.6g}', '-dmstep', f'{args.dm_step:.6g}', '-numdms', str(numdms), '-downsamp', str(args.downsamp), '-mask', str(mask_path), '-o', str(block_prefix), *job.context_fits_paths])
+            cmd.extend([
+                '-nobary', '-numout', str(job.center_num_samples * len(job.context_fits_paths)), '-nsub', str(args.nsub),
+                '-lodm', f'{lodm:.6g}', '-dmstep', f'{args.dm_step:.6g}', '-numdms', str(numdms),
+                '-downsamp', str(args.downsamp), '-mask', str(mask_path),
+                '-o', str(block_prefix), *job.context_fits_paths,
+            ])
             rc = run_command(cmd, work_dir, log_path, env=env)
             if rc != 0 and args.retry_nsub and args.retry_nsub > args.nsub:
                 retry_cmd = list(cmd)
@@ -462,10 +485,16 @@ def run_job(job, args_dict):
 
         valid_dat_path = write_valid_dat_list(work_dir, args, log_path)
         single_pulse   = shutil.which('single_pulse_search.py') or 'single_pulse_search.py'
-        xargs_cmd      = f'cat {valid_dat_path.name} | xargs -r -n {args.xargs_chunk} -P {args.xargs_procs} python {single_pulse} -b -m {args.maxwidth} -t {args.threshold} -p'
+        xargs_cmd      = (
+            f'cat {valid_dat_path.name} | xargs -r -n {args.xargs_chunk} -P {args.xargs_procs} '
+            f'python {single_pulse} -b -m {args.maxwidth} -t {args.threshold} -p'
+        )
         rc             = run_command(xargs_cmd, work_dir, log_path, shell=True, env=env)
         if rc != 0:
-            fallback_cmd = f'cat {valid_dat_path.name} | xargs -r -n {args.xargs_chunk} -P {args.xargs_procs} sh -c \'for dat in "$@"; do python {single_pulse} -b -m {args.maxwidth} -t {args.threshold} -p "$dat" || exit 1; done\' sh'
+            fallback_cmd = (
+                f'cat {valid_dat_path.name} | xargs -r -n {args.xargs_chunk} -P {args.xargs_procs} '
+                f'sh -c \'for dat in "$@"; do python {single_pulse} -b -m {args.maxwidth} -t {args.threshold} -p "$dat" || exit 1; done\' sh'
+            )
             rc           = run_command(fallback_cmd, work_dir, log_path, shell=True, env=env)
         if rc != 0: raise RuntimeError(f'single_pulse_search 失败 rc={rc}')
 
@@ -480,7 +509,10 @@ def run_job(job, args_dict):
 
         if args.keep_candidates: write_jsonl(candidate_path, candidates)
         write_jsonl(event_path, events)
-        status.update({'status': 'done', 'candidate_count': candidate_count, 'event_count': len(events), 'finished_unix': time.time(), 'elapsed_seconds': time.time() - started})
+        status.update({
+            'status': 'done', 'candidate_count': candidate_count, 'event_count': len(events),
+            'finished_unix': time.time(), 'elapsed_seconds': time.time() - started,
+        })
         status_path.parent.mkdir(parents=True, exist_ok=True)
         status_path.write_text(json.dumps(status, indent=2, sort_keys=True) + '\n', encoding='utf-8')
         if not args.keep_dat: remove_prepsubband_outputs(work_dir)
@@ -521,7 +553,10 @@ def analyze(truth, events, args, processed_keys=None):
     for row in truth: truths_by_key.setdefault(truth_key(row), []).append(row)
     for event in events: events_by_key.setdefault(candidate_key(event), []).append(event)
 
-    ordered_truth        = sorted(truth, key=lambda item: (str(item['quantization']), int(item['batch']), str(item['output_file_stem']), str(item['injection_id'])))
+    ordered_truth        = sorted(
+        truth,
+        key=lambda item: (str(item['quantization']), int(item['batch']), str(item['output_file_stem']), str(item['injection_id'])),
+    )
     truth_indices_by_key = {}
     for truth_index, row in enumerate(ordered_truth): truth_indices_by_key.setdefault(truth_key(row), []).append(truth_index)
 
@@ -533,7 +568,11 @@ def analyze(truth, events, args, processed_keys=None):
             row = ordered_truth[truth_index]
             for event_index, event in enumerate(local_events):
                 if not event_matches_truth(event, row, args.source_dm_tolerance, args.source_time_tolerance_ms): continue
-                score = abs(event_dt_ms(event, row)) / max(args.source_time_tolerance_ms, 1e-6) + abs(event_ddm(event, row)) / max(args.source_dm_tolerance, 1e-6) - 0.001 * float(event['sigma'])
+                score = (
+                    abs(event_dt_ms(event, row)) / max(args.source_time_tolerance_ms, 1e-6)
+                    + abs(event_ddm(event, row)) / max(args.source_dm_tolerance, 1e-6)
+                    - 0.001 * float(event['sigma'])
+                )
                 edges.append((local_truth_index, event_index, score))
         for local_truth_index, event_index in maximum_cardinality_min_cost_matching(len(truth_indices), len(local_events), edges).items():
             assignments[truth_indices[local_truth_index]] = local_events[event_index]
@@ -695,7 +734,10 @@ def aggregate_and_plot(args, truth):
     events = load_jsonl_tree(args.output_root / 'events')
     if not events and (args.output_root / 'candidates').exists(): events = cluster_events(load_jsonl_tree(args.output_root / 'candidates'), args)
     statuses       = load_statuses(args.output_root)
-    processed_keys = {(str(row['quantization']), int(row['batch']), str(row['file_stem'])) for row in statuses if row.get('status') in {'done', 'skipped'}} or {candidate_key(row) for row in events}
+    processed_keys = {
+        (str(row['quantization']), int(row['batch']), str(row['file_stem']))
+        for row in statuses if row.get('status') in {'done', 'skipped'}
+    } or {candidate_key(row) for row in events}
 
     matches, false_positives     = analyze(truth, events, args, processed_keys)
     aggregate, analysis, figures = args.output_root / 'aggregate', args.output_root / 'analysis', args.output_root / 'publication_figures'
@@ -704,10 +746,17 @@ def aggregate_and_plot(args, truth):
     write_csv(aggregate / 'all_events.csv', events, sorted({key for row in events for key in row}) or ['event_id'])
 
     summary = summarize(matches, false_positives)
-    write_csv(aggregate / 'summary.csv', summary, ['quantization', 'truth_count', 'detected_count', 'localized_count', 'false_positive_count', 'recall', 'localized_fraction', 'precision_proxy'])
+    write_csv(aggregate / 'summary.csv', summary, [
+        'quantization', 'truth_count', 'detected_count', 'localized_count', 'false_positive_count',
+        'recall', 'localized_fraction', 'precision_proxy',
+    ])
 
     specs            = param_specs_for_truth(matches)
-    cell_fields      = ['quantization', 'parameter', 'param_bin', 'fluence_snr_bin', 'param_low', 'param_high', 'fluence_snr_low', 'fluence_snr_high', 'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy']
+    cell_fields      = [
+        'quantization', 'parameter', 'param_bin', 'fluence_snr_bin',
+        'param_low', 'param_high', 'fluence_snr_low', 'fluence_snr_high',
+        'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy',
+    ]
     tables, snr_rows = detailed_tables(matches, false_positives, specs)
     all_cells        = []
     for parameter, spec in specs.items():
@@ -769,7 +818,10 @@ def run_presto_campaign(args):
     if args.sim_root is None: args.sim_root = args.input_run_root / 'simdata' if args.input_run_root is not None else DEFAULT_SIM_ROOT
     if args.truth_root is None: args.truth_root = args.input_run_root / 'truth_archive' if args.input_run_root is not None else DEFAULT_TRUTH_ROOT
     if args.input_run_root is not None: args.input_run_root = args.input_run_root.resolve()
-    args.sim_root, args.truth_root, args.output_root, args.scratch_root = args.sim_root.resolve(), args.truth_root.resolve(), args.output_root.resolve(), args.scratch_root.resolve()
+    args.sim_root, args.truth_root, args.output_root, args.scratch_root = (
+        args.sim_root.resolve(), args.truth_root.resolve(),
+        args.output_root.resolve(), args.scratch_root.resolve(),
+    )
     if args.data_path:
         args.data_path = args.data_path.resolve()
         args.sim_root  = args.truth_root = args.data_path
@@ -801,7 +853,12 @@ def run_presto_campaign(args):
                 done  += 1
                 if status.get('status') == 'failed': failures += 1
                 if done == 1 or done % 20 == 0 or status.get('status') == 'failed':
-                    print(f"[campaign] done={done}/{len(jobs)} failures={failures} last={status.get('quantization')} b{status.get('batch'):02d} {status.get('file_stem')} status={status.get('status')} cand={status.get('candidate_count', '')}", flush=True)
+                    print(
+                        f"[campaign] done={done}/{len(jobs)} failures={failures} "
+                        f"last={status.get('quantization')} b{status.get('batch'):02d} {status.get('file_stem')} "
+                        f"status={status.get('status')} cand={status.get('candidate_count', '')}",
+                        flush=True,
+                    )
         if failures: print(f'[WARN] {failures} jobs failed; aggregating successful jobs only.', flush=True)
 
     # 4. 聚合分析与绘图

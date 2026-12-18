@@ -70,7 +70,11 @@ def run_section(args):
     classifier       = gate.load_binary_classifier(classifier_ckpt, model_name=args.classifier_model_name)
     for identifier, files, info in section:
         save_path = output_root / info['source'] / 'CentData' / info['date'] / info['beam']
-        gate.process_fits_list(files, save_path, model, classifier, config, decode_fn, n_search_files=info.get('n_search_files'), task_identifier=identifier, task_info=info, bad_fits_log=str(output_root / 'bad_fits.log'))
+        gate.process_fits_list(
+            files, save_path, model, classifier, config, decode_fn,
+            n_search_files=info.get('n_search_files'), task_identifier=identifier, task_info=info,
+            bad_fits_log=str(output_root / 'bad_fits.log'),
+        )
 
 
 if __name__ == '__main__':

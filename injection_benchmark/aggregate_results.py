@@ -22,7 +22,11 @@ PARAM_SPECS      = {
     'dm_pc_cm3'             : {'label': 'DM (pc cm$^{-3}$)', 'bins': [100, 300, 500, 800, 1100, 1400, 1700, 2000]},
     'width_ms_fwhm'         : {'label': 'Temporal FWHM (ms)', 'bins': [1, 1.5, 2.5, 4, 6.5, 10, 15, 20]},
     'bandwidth_mhz_fwhm'    : {'label': 'Spectral FWHM (MHz)', 'bins': [50, 75, 110, 160, 230, 340, 500]},
-    'scattering_ms_at_1ghz' : {'label': 'Scattering tau at 1 GHz (ms)', 'bins': [0, 1e-9, 0.03, 0.1, 0.3, 1, 3, 10], 'labels': ['0', '0.00-0.03', '0.03-0.10', '0.10-0.30', '0.30-1', '1-3', '3-10']},
+    'scattering_ms_at_1ghz' : {
+        'label'  : 'Scattering tau at 1 GHz (ms)',
+        'bins'   : [0, 1e-9, 0.03, 0.1, 0.3, 1, 3, 10],
+        'labels' : ['0', '0.00-0.03', '0.03-0.10', '0.10-0.30', '0.30-1', '1-3', '3-10'],
+    },
     'center_freq_mhz'       : {'label': 'Center frequency (MHz)', 'bins': None},
     'per_channel_peak_snr'  : {'label': 'Peak S/N per FWHM-band channel', 'bins': [0.05, 0.1, 0.2, 0.4, 0.8, 1.6, 3.5, 8]},
 }
@@ -285,7 +289,11 @@ def run_aggregate(args):
         for quantization in QUANTIZATIONS:
             recall, precision, counts, fp = cell_tables(matches, false_positives, parameter, bins, quantization)
             per_quant[quantization]       = (recall, precision, counts, fp)
-            plot_metric_pair(args.output_dir / f'fluence_snr_vs_{parameter}_{quantization}.png', f"{quantization}: fluence S/N vs {spec['label']}", spec['label'], bins, labels, recall, precision, counts)
+            plot_metric_pair(
+                args.output_dir / f'fluence_snr_vs_{parameter}_{quantization}.png',
+                f"{quantization}: fluence S/N vs {spec['label']}",
+                spec['label'], bins, labels, recall, precision, counts,
+            )
             for y, (lo, hi) in enumerate(zip(bins[:-1], bins[1:])):
                 for x, (snr_lo, snr_hi) in enumerate(zip(FLUENCE_SNR_BINS[:-1], FLUENCE_SNR_BINS[1:])):
                     cell_rows.append({
@@ -304,9 +312,17 @@ def run_aggregate(args):
 
         raw_recall, raw_precision, _, _       = per_quant['raw8']
         packed_recall, packed_precision, _, _ = per_quant['packed2']
-        plot_loss_pair(args.output_dir / f'fluence_snr_vs_{parameter}_raw8_minus_packed2.png', f"2-bit quantization loss: fluence S/N vs {spec['label']}", spec['label'], bins, labels, raw_recall - packed_recall, raw_precision - packed_precision)
+        plot_loss_pair(
+            args.output_dir / f'fluence_snr_vs_{parameter}_raw8_minus_packed2.png',
+            f"2-bit quantization loss: fluence S/N vs {spec['label']}",
+            spec['label'], bins, labels, raw_recall - packed_recall, raw_precision - packed_precision,
+        )
 
-    cell_fields = ['quantization', 'parameter', 'param_low', 'param_high', 'fluence_snr_low', 'fluence_snr_high', 'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy']
+    cell_fields = [
+        'quantization', 'parameter', 'param_low', 'param_high',
+        'fluence_snr_low', 'fluence_snr_high',
+        'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy',
+    ]
     write_csv(args.output_dir / 'cell_metrics.csv', cell_rows, cell_fields)
     print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
 

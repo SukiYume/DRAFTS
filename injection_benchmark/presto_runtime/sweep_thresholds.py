@@ -16,7 +16,12 @@ BENCHMARK_DIR = Path(__file__).resolve().parent.parent
 if str(BENCHMARK_DIR) not in sys.path: sys.path.insert(0, str(BENCHMARK_DIR))
 
 from matching import maximum_cardinality_min_cost_matching
-from search_utils import FLUENCE_SNR_BINS, QUANTIZATIONS, bin_index, event_ddm, event_dt_ms, candidate_key, event_matches_truth, plot_parameter_cells, plot_snr_rows, read_csv, threshold_slug, truth_key, write_csv
+from search_utils import (
+    FLUENCE_SNR_BINS, QUANTIZATIONS,
+    bin_index, event_ddm, event_dt_ms, candidate_key, event_matches_truth,
+    plot_parameter_cells, plot_snr_rows,
+    read_csv, threshold_slug, truth_key, write_csv,
+)
 
 
 # 将浮点阈值向上换算为 0.01 精度整数门限
@@ -65,7 +70,10 @@ def fp_total_for_threshold(hist, threshold_centi):
 # 汇总高于指定阈值的各参数单元格误报计数矩阵
 def fp_cells_for_threshold(hist, specs, threshold_centi):
 
-    out = {(parameter, quant): np.zeros((len(spec['bins']) - 1, len(FLUENCE_SNR_BINS) - 1), dtype=np.int64) for parameter, spec in specs.items() for quant in QUANTIZATIONS}
+    out = {
+        (parameter, quant): np.zeros((len(spec['bins']) - 1, len(FLUENCE_SNR_BINS) - 1), dtype=np.int64)
+        for parameter, spec in specs.items() for quant in QUANTIZATIONS
+    }
     for (parameter, quant, sig, fluence_snr_bin, param_bin), count in hist.items():
         if sig >= threshold_centi: out[(parameter, quant)][param_bin, fluence_snr_bin] += count
 
@@ -80,13 +88,20 @@ def threshold_assignments(sorted_truth, events_by_key, threshold_centi, source_d
 
     assignments = {}
     for key, truth_indices in truth_indices_by_key.items():
-        local_events = sorted((event for event in events_by_key.get(key, []) if int(event['sigma_centi']) >= threshold_centi), key=lambda event: str(event['event_id']))
+        local_events = sorted(
+            (event for event in events_by_key.get(key, []) if int(event['sigma_centi']) >= threshold_centi),
+            key=lambda event: str(event['event_id']),
+        )
         edges        = []
         for local_truth_index, truth_index in enumerate(truth_indices):
             row = sorted_truth[truth_index]
             for event_index, event in enumerate(local_events):
                 if not event_matches_truth(event, row, source_dm_tol, source_time_tol_ms): continue
-                score = abs(event_dt_ms(event, row)) / max(source_time_tol_ms, 1e-6) + abs(event_ddm(event, row)) / max(source_dm_tol, 1e-6) - 0.001 * float(event['sigma'])
+                score = (
+                    abs(event_dt_ms(event, row)) / max(source_time_tol_ms, 1e-6)
+                    + abs(event_ddm(event, row)) / max(source_dm_tol, 1e-6)
+                    - 0.001 * float(event['sigma'])
+                )
                 edges.append((local_truth_index, event_index, score))
 
         for local_truth_index, event_index in maximum_cardinality_min_cost_matching(len(truth_indices), len(local_events), edges).items():
@@ -96,7 +111,11 @@ def threshold_assignments(sorted_truth, events_by_key, threshold_centi, source_d
 
 
 # 计算单个 sigma 阈值下的总体摘要、参数二维网格与 fluence S/N 曲线数据
-def compute_threshold(threshold, truth, specs, events_by_key, fp_total_hist, fp_cell_hist, source_dm_tol, source_time_tol_ms, localize_dm_tol, localize_time_tol_ms):
+def compute_threshold(
+    threshold, truth, specs, events_by_key,
+    fp_total_hist, fp_cell_hist,
+    source_dm_tol, source_time_tol_ms, localize_dm_tol, localize_time_tol_ms,
+):
 
     thr_centi    = sigma_threshold_centi(threshold)
     sorted_truth = sorted(truth, key=lambda row: (str(row['quantization']), int(row['batch']), str(row['output_file_stem']), str(row['injection_id'])))
@@ -105,8 +124,14 @@ def compute_threshold(threshold, truth, specs, events_by_key, fp_total_hist, fp_
     summary              = {quant: {'truth_count': 0, 'detected_count': 0, 'localized_count': 0} for quant in QUANTIZATIONS}
     fluence_snr_counts   = {quant: np.zeros(len(FLUENCE_SNR_BINS) - 1, dtype=np.int64) for quant in QUANTIZATIONS}
     fluence_snr_detected = {quant: np.zeros(len(FLUENCE_SNR_BINS) - 1, dtype=np.int64) for quant in QUANTIZATIONS}
-    match_counts         = {(parameter, quant): np.zeros((len(spec['bins']) - 1, len(FLUENCE_SNR_BINS) - 1), dtype=np.int64) for parameter, spec in specs.items() for quant in QUANTIZATIONS}
-    detected_counts      = {(parameter, quant): np.zeros((len(spec['bins']) - 1, len(FLUENCE_SNR_BINS) - 1), dtype=np.int64) for parameter, spec in specs.items() for quant in QUANTIZATIONS}
+    match_counts         = {
+        (parameter, quant): np.zeros((len(spec['bins']) - 1, len(FLUENCE_SNR_BINS) - 1), dtype=np.int64)
+        for parameter, spec in specs.items() for quant in QUANTIZATIONS
+    }
+    detected_counts      = {
+        (parameter, quant): np.zeros((len(spec['bins']) - 1, len(FLUENCE_SNR_BINS) - 1), dtype=np.int64)
+        for parameter, spec in specs.items() for quant in QUANTIZATIONS
+    }
 
     for truth_index, row in enumerate(sorted_truth):
         quant                          = row['quantization']
@@ -148,7 +173,11 @@ def compute_threshold(threshold, truth, specs, events_by_key, fp_total_hist, fp_
         for quant in QUANTIZATIONS:
             for y, (param_lo, param_hi) in enumerate(zip(spec['bins'][:-1], spec['bins'][1:])):
                 for x, (snr_lo, snr_hi) in enumerate(zip(FLUENCE_SNR_BINS[:-1], FLUENCE_SNR_BINS[1:])):
-                    total, detected, fp = int(match_counts[(parameter, quant)][y, x]), int(detected_counts[(parameter, quant)][y, x]), int(fp_cells[(parameter, quant)][y, x])
+                    total, detected, fp = (
+                        int(match_counts[(parameter, quant)][y, x]),
+                        int(detected_counts[(parameter, quant)][y, x]),
+                        int(fp_cells[(parameter, quant)][y, x]),
+                    )
                     cell_rows.append({
                         'quantization'              : quant,
                         'parameter'                 : parameter,
@@ -190,9 +219,19 @@ def compute_threshold(threshold, truth, specs, events_by_key, fp_total_hist, fp_
 def write_threshold_outputs(result, specs, out_dir, threshold):
 
     aggregate, analysis, figures = out_dir / 'aggregate', out_dir / 'analysis', out_dir / 'figures'
-    summary_fields               = ['quantization', 'truth_count', 'detected_count', 'localized_count', 'false_positive_count', 'recall', 'localized_fraction', 'precision_proxy']
-    cell_fields                  = ['quantization', 'parameter', 'param_bin', 'fluence_snr_bin', 'param_low', 'param_high', 'fluence_snr_low', 'fluence_snr_high', 'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy']
-    snr_fields                   = ['quantization', 'fluence_snr_low', 'fluence_snr_high', 'fluence_snr_center', 'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy']
+    summary_fields               = [
+        'quantization', 'truth_count', 'detected_count', 'localized_count', 'false_positive_count',
+        'recall', 'localized_fraction', 'precision_proxy',
+    ]
+    cell_fields                  = [
+        'quantization', 'parameter', 'param_bin', 'fluence_snr_bin',
+        'param_low', 'param_high', 'fluence_snr_low', 'fluence_snr_high',
+        'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy',
+    ]
+    snr_fields                   = [
+        'quantization', 'fluence_snr_low', 'fluence_snr_high', 'fluence_snr_center',
+        'n_injected', 'n_detected', 'n_false_positive_assigned', 'recall', 'precision_proxy',
+    ]
 
     write_csv(aggregate / 'summary.csv', result['summary'], summary_fields)
     write_csv(analysis / 'cells_all_parameters.csv', result['cells'], cell_fields)
@@ -213,12 +252,27 @@ def run_sweep(args):
 
     combined = []
     for threshold in thresholds:
-        result = compute_threshold(threshold, truth, specs, events_by_key, fp_total_hist, fp_cell_hist, args.source_dm_tolerance, args.source_time_tolerance_ms, args.localize_dm_tolerance, args.localize_time_tolerance_ms)
+        result = compute_threshold(
+            threshold, truth, specs, events_by_key,
+            fp_total_hist, fp_cell_hist,
+            args.source_dm_tolerance, args.source_time_tolerance_ms,
+            args.localize_dm_tolerance, args.localize_time_tolerance_ms,
+        )
         write_threshold_outputs(result, specs, args.output_dir / f'sigma_ge_{threshold_slug(threshold)}', threshold)
         for row in result['summary']: combined.append({**row, 'threshold': threshold})
 
-    write_csv(args.output_dir / 'summary_by_threshold.csv', combined, ['threshold', 'quantization', 'truth_count', 'detected_count', 'localized_count', 'false_positive_count', 'recall', 'localized_fraction', 'precision_proxy'])
-    (args.output_dir / 'run_summary.json').write_text(json.dumps({'package_dir': str(args.package_dir.resolve()), 'thresholds': thresholds, 'summary': combined}, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    write_csv(args.output_dir / 'summary_by_threshold.csv', combined, [
+        'threshold', 'quantization',
+        'truth_count', 'detected_count', 'localized_count', 'false_positive_count',
+        'recall', 'localized_fraction', 'precision_proxy',
+    ])
+    (args.output_dir / 'run_summary.json').write_text(
+        json.dumps(
+            {'package_dir': str(args.package_dir.resolve()), 'thresholds': thresholds, 'summary': combined},
+            indent=2, sort_keys=True,
+        ) + '\n',
+        encoding='utf-8',
+    )
     print(json.dumps({'output_dir': str(args.output_dir.resolve()), 'thresholds': thresholds, 'summary': combined}, indent=2, sort_keys=True), flush=True)
 
 

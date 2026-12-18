@@ -107,11 +107,18 @@ def summarize_metrics(matches, total_gt, dist_thr):
     selected = selected[~np.isnan(selected)]
     if selected.size:
         p50, p90, p95 = (float(np.percentile(selected, q)) for q in (50, 90, 95))
-        worst         = {'mean_center_dist': float(np.mean(selected)), 'p50_center_dist': p50, 'p90_center_dist': p90, 'p95_center_dist': p95, 'center_quality': max(0.0, 1.0 - p90 / float(dist_thr))}
+        worst         = {
+            'mean_center_dist': float(np.mean(selected)),
+            'p50_center_dist': p50, 'p90_center_dist': p90, 'p95_center_dist': p95,
+            'center_quality': max(0.0, 1.0 - p90 / float(dist_thr)),
+        }
 
     precision_v, recall_v = float(precision[best]), float(recall[best])
     score                 = RECALL_WEIGHT * recall_v + PRECISION_WEIGHT * precision_v + CENTER_QUALITY_WEIGHT * worst['center_quality']
 
-    return {'f1': float(f1[best]), 'f1_conf': float(conf[best]), 'precision': precision_v, 'recall': recall_v, **worst, 'score': score, 'dist_thr': float(dist_thr)}
+    return {
+        'f1': float(f1[best]), 'f1_conf': float(conf[best]), 'precision': precision_v, 'recall': recall_v,
+        **worst, 'score': score, 'dist_thr': float(dist_thr),
+    }
 
 # fmt: on

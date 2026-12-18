@@ -203,7 +203,10 @@ class BurstDataset(Dataset):
                 for j in range(period):
                     xs = np.random.randint(512 // period * j, 512 // period * (j + 1))
                     xl = np.random.randint(512 // period // 5, 512 // period // 3 * 2)
-                    data[xs:xs + xl, insert_start:insert_start + length] = np.random.rand(np.min([512 - xs, xl]), np.min([512 - insert_start, length])) * 0.5 + dmax
+                    data[xs:xs + xl, insert_start:insert_start + length] = np.random.rand(
+                        np.min([512 - xs, xl]),
+                        np.min([512 - insert_start, length]),
+                    ) * 0.5 + dmax
 
         # 5. 40%：在梯形区域内密集画斜线，模拟连续斜纹干扰
         if np.random.rand() > 0.6:
