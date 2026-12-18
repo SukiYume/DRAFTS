@@ -64,17 +64,15 @@ python generate_injections.py --background-dir /path/to/background_fits \
 
 ## 注入信号模型
 
-[`signal_injection.py`](signal_injection.py) 在原始采样网格上积分脉冲轮廓。[`generate_injections.py`](generate_injections.py) 将信号叠加到双偏振背景并记录真值。
+[`signal_injection.py`](signal_injection.py) 生成模拟脉冲，[`generate_injections.py`](generate_injections.py) 将其注入双偏振背景并记录真值。
 
 | 物理量或输出 | 定义 |
 | --- | --- |
-| 参考时刻 | `highest_freq_toa_global_raw_sample` 是最高频通道 `f_max` 的参考到达采样号 `n₀`，从所选首个 FITS 的起点计数 |
-| 色散 | `n(f) = n₀ + K_DM × DM × (f⁻² − f_max⁻²) / Δt`。`K_DM = 4.15e3` s MHz² pc⁻¹ cm³，频率用 MHz，DM 用 pc cm⁻³，采样间隔 `Δt` 用秒 |
-| 频谱 | 高斯包络的标准差为 `bandwidth_mhz_fwhm / √(8 ln 2)`，可叠加余弦闪烁调制 |
-| 时间轮廓 | 无散射或散射很弱时用高斯。其余情况用高斯与单边指数尾卷积的 ex-Gaussian，按通道归一化峰值。散射时标 `τ(f) = τ(1 GHz) × (f / 1000 MHz)⁻⁴` |
-| `fluence_snr` | 量化前的理想匹配滤波信噪比。以白化时频模板的 L2 范数 `template_l2_norm` 定标，`per_channel_peak_snr = fluence_snr / template_l2_norm` |
-| `raw8` | 对两路偏振分别随机舍入信号增量，与背景相加后限幅到 `[0, 255]` |
-| `packed2` | 将两路 8 位数据求和，按每个频率通道的三个四分位点量化为 0–3 级，每字节打包 4 个值 |
+| 参考时刻 | `highest_freq_toa_global_raw_sample` 记录脉冲到达最高频通道的采样号，从所选首个 FITS 的起点计数 |
+| 色散 | DM 越大，低频信号相对高频信号的到达延迟越长 |
+| 频谱与轮廓 | 频谱采用高斯包络，可叠加闪烁。散射使高斯脉冲产生指数拖尾，低频处拖尾更长 |
+| `fluence_snr` | 量化前的理想匹配滤波信噪比，按白化时频模板的 L2 范数定标 |
+| 量化 | `raw8` 保留两路 8 位偏振数据。`packed2` 将两路求和后，按各通道的四分位点量化为 2 位 |
 
 ## 搜索与对照
 
