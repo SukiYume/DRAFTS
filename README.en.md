@@ -9,7 +9,7 @@
 <p align="center"><strong>Deep learning-based RAdio Fast Transient Search pipeline</strong></p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="Data PSRFITS" src="https://img.shields.io/badge/Data-PSRFITS-555555?style=flat-square">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-238636?style=flat-square"></a>
   <a href="https://arxiv.org/abs/2410.03200"><img alt="arXiv:2410.03200" src="https://img.shields.io/badge/arXiv-2410.03200-b31b1b?style=flat-square"></a>
@@ -38,7 +38,7 @@ flowchart LR
 
 ## Modules
 
-Each of the six modules includes its own code, dependency list, and documentation, so you can copy any module directory and run it independently.
+Each of the six modules includes its own code, dependency list, and documentation, so you can copy any module directory and run it independently. The six module READMEs below are written in Chinese.
 
 | Module | Inputs and outputs | Common entry points |
 | --- | --- | --- |
@@ -53,14 +53,14 @@ Each of the six modules includes its own code, dependency list, and documentatio
 
 ### 1. Set up the search environment
 
-This example uses Linux, Bash, Python 3.11, an NVIDIA GPU, and CUDA Toolkit 12.6. For other CUDA versions, follow the [PyTorch](https://pytorch.org/get-started/locally/) and [CuPy](https://docs.cupy.dev/en/stable/install.html) installation guides to select compatible builds.
+This example uses Linux, Bash, Python 3.10+, an NVIDIA GPU, and CUDA Toolkit 12.6. For other CUDA versions, follow the [PyTorch](https://pytorch.org/get-started/locally/) and [CuPy](https://docs.cupy.dev/en/stable/install.html) installation guides to select compatible builds.
 
 ```bash
 git clone https://github.com/SukiYume/DRAFTS.git
 cd DRAFTS/search_pipeline
-python3.11 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
 python - <<'PY'
@@ -123,7 +123,7 @@ The paper uses [FAST-FREX](https://doi.org/10.57760/sciencedb.15070) for indepen
 
 If you use DRAFTS in your research, please cite Zhang et al. (2025), [ApJS, 276, 20](https://doi.org/10.3847/1538-4365/ad8f31) ([arXiv:2410.03200](https://arxiv.org/abs/2410.03200)). Report your observation coverage, model weights, DM grid, filter settings, and thresholds.
 
-Copy the BibTeX entry below into your `.bib` file and use `\cite{2025ApJS..276...20Z}` in your manuscript. AASTeX provides the `\apjs` macro. For other templates, you can spell out the journal name as `The Astrophysical Journal Supplement Series`.
+Save the entry in your `.bib` file and cite it with `\cite{2025ApJS..276...20Z}`, replacing `\apjs` with `The Astrophysical Journal Supplement Series` if your template lacks the macro.
 
 ```bibtex
 @ARTICLE{2025ApJS..276...20Z,

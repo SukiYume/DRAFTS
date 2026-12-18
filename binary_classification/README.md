@@ -3,7 +3,7 @@
 <p align="center"><strong>从消色散时频切片判断候选是否包含脉冲，并导出每个样本的正类概率。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="Model ConvNeXt" src="https://img.shields.io/badge/Model-ConvNeXt-238636?style=flat-square">
   <img alt="Training PyTorch" src="https://img.shields.io/badge/Training-PyTorch-ca4828?style=flat-square">
 </p>
@@ -18,7 +18,7 @@
 
 ## 安装与数据
 
-在本目录使用 Python 3.11 和匹配 CUDA 的 PyTorch、torchvision。训练脚本使用 Bash。
+在本目录使用 Python 3.10+ 和匹配 CUDA 的 PyTorch、torchvision。训练脚本使用 Bash。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -70,6 +70,11 @@ python binary_infer.py --data-path ./Data \
 
 - 训练目录包含每轮模型和 EMA 权重、`best_model.pth`、`best_model_ema.pth`、`last_checkpoint.pth` 与 `logs.json`。
 - `binary_predictions.csv` 记录样本来源、标签 `label`、预测类别 `pred` 和两类概率 `prob_false`、`prob_true`。终端准确率覆盖输入目录的全部去重样本，评估泛化能力时请用 `--data-path` 指定独立测试集。
+
+**部署到搜索目录**
+
+- 将选定的 `ConvNeXtNet` 权重 `best_model_ema.pth` 复制到 `search_pipeline/models/`，以 `classifier.pth` 保存。
+- 在 `d-center-binary-gate.py` 或 `d-dm-time.py` 底部设置 `classifier_ckpt = './models/classifier.pth'`，将 `classifier_name` 设为训练时的骨干名称，例如 `'convnext_small'`。
 
 ---
 

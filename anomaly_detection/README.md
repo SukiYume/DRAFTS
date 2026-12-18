@@ -1,9 +1,9 @@
 <h1 align="center">DRAFTS · 时频异常检测</h1>
 
-<p align="center"><strong>用自编码器对多尺度时频切片评分，定位值得复核的观测片段。</strong></p>
+<p align="center"><strong>用自编码器对多尺度时频切片评分，定位值得复核的观测片段。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="Model AE + VAE" src="https://img.shields.io/badge/Model-AE%20%2B%20VAE-238636?style=flat-square">
   <img alt="Input HDF5" src="https://img.shields.io/badge/Input-HDF5-555555?style=flat-square">
 </p>
@@ -20,13 +20,15 @@
 
 ## 安装与数据
 
-在本目录使用 Python 3.11、PyTorch 2.3 及以上版本。GPU 训练需要与 CUDA 匹配的 PyTorch 和 torchvision。
+在本目录使用 Python 3.10+、PyTorch 2.3 及以上版本。GPU 训练需要与 CUDA 匹配的 PyTorch 和 torchvision。
 
 ```bash
 python -m pip install -r requirements.txt
 python prepare_data.py /path/to/observations --output ./train.h5 \
   --down_times 8 16 32 64 128 256 --num_workers 4
 ```
+
+`prepare_data.py` 优先使用 `fitsio` 加速读取，未安装时自动回退到 `astropy`。
 
 输入接受单个 FITS、目录或通配符。目录扫描会递归查找 `.fit` 与 `.fits`。频率通道数须为 512 的整数倍，每张切片使用 `512 × 时间倍率` 个原始采样点。每个文件只取完整切片。
 

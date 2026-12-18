@@ -3,12 +3,12 @@
 <p align="center"><strong>把已知脉冲注入同一段 FAST 背景，比较 DRAFTS 与 PRESTO 的探测结果。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="Input PSRFITS" src="https://img.shields.io/badge/Input-PSRFITS-555555?style=flat-square">
   <img alt="Baseline PRESTO" src="https://img.shields.io/badge/Baseline-PRESTO-9a6700?style=flat-square">
 </p>
 
-<p align="center"><a href="#评估流程">评估流程</a> · <a href="#安装与权重">安装与权重</a> · <a href="#生成注入数据">生成注入数据</a> · <a href="#搜索与对照">搜索与对照</a> · <a href="#结果解读">结果解读</a></p>
+<p align="center"><a href="#评估流程">评估流程</a> · <a href="#安装与权重">安装与权重</a> · <a href="#生成注入数据">生成注入数据</a> · <a href="#注入信号模型">注入信号模型</a> · <a href="#搜索与对照">搜索与对照</a> · <a href="#结果解读">结果解读</a></p>
 
 ---
 
@@ -30,7 +30,7 @@ flowchart LR
 
 ## 安装与权重
 
-在本目录使用 Python 3.11。DRAFTS 搜索需要匹配 CUDA 的 PyTorch、torchvision 和 CuPy。下例使用 CUDA 12。
+在本目录使用 Python 3.10+。DRAFTS 搜索需要匹配 CUDA 的 PyTorch、torchvision 和 CuPy。下例使用 CUDA 12。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -62,6 +62,20 @@ python generate_injections.py --background-dir /path/to/background_fits \
 | `--count`、`--seed` | `512`、`20260613` | 注入次数与随机种子 |
 | `--dm-range` | `100 2000` | 注入 DM 的上下限，单位为 pc cm⁻³ |
 
+## 注入信号模型
+
+[`signal_injection.py`](signal_injection.py) 在原始采样网格上积分脉冲轮廓。[`generate_injections.py`](generate_injections.py) 将信号叠加到双偏振背景并记录真值。
+
+| 物理量或输出 | 定义 |
+| --- | --- |
+| 参考时刻 | `highest_freq_toa_global_raw_sample` 是最高频通道 `f_max` 的参考到达采样号 `n₀`，从所选首个 FITS 的起点计数 |
+| 色散 | `n(f) = n₀ + K_DM × DM × (f⁻² − f_max⁻²) / Δt`。`K_DM = 4.15e3` s MHz² pc⁻¹ cm³，频率用 MHz，DM 用 pc cm⁻³，采样间隔 `Δt` 用秒 |
+| 频谱 | 高斯包络的标准差为 `bandwidth_mhz_fwhm / √(8 ln 2)`，可叠加余弦闪烁调制 |
+| 时间轮廓 | 无散射或散射很弱时用高斯。其余情况用高斯与单边指数尾卷积的 ex-Gaussian，按通道归一化峰值。散射时标 `τ(f) = τ(1 GHz) × (f / 1000 MHz)⁻⁴` |
+| `fluence_snr` | 量化前的理想匹配滤波信噪比。以白化时频模板的 L2 范数 `template_l2_norm` 定标，`per_channel_peak_snr = fluence_snr / template_l2_norm` |
+| `raw8` | 对两路偏振分别随机舍入信号增量，与背景相加后限幅到 `[0, 255]` |
+| `packed2` | 将两路 8 位数据求和，按每个频率通道的三个四分位点量化为 0–3 级，每字节打包 4 个值 |
+
 ## 搜索与对照
 
 两个脚本依次接收输入目录和输出目录，也可用 `DATA_PATH`、`OUTPUT_DIR` 设置。默认输入为 `simdata/demo_raw8/`。评估 2 位数据时，两条命令都使用 `./simdata/demo_packed2`。
@@ -87,6 +101,8 @@ GPUS=0 WORKERS=1 bash run_presto.sh ./simdata/demo_raw8 ./results/demo_presto
 
 - **DRAFTS** 的分段候选见 `candidate_manifests/`。`analysis/` 下的 `summary_metrics.json`、`matches.csv` 和 `false_positives.csv` 分别给出汇总指标、真值匹配和误报。
 - **PRESTO** 的事件见 `events/`，汇总见 `aggregate/summary.csv` 和 `run_summary.json`。部分任务失败时也可能生成汇总，请结合 `status/` 核对实际完成范围。
+
+复用 PRESTO 搜索结果时，用 [`export_threshold_data.py`](presto_runtime/export_threshold_data.py) 导出事件和真值摘要，[`sweep_thresholds.py`](presto_runtime/sweep_thresholds.py) 离线重算各阈值指标，[`finalize_existing_run.py`](presto_runtime/finalize_existing_run.py) 核对原阈值的统计并补齐图表和汇总。
 
 两条路径的默认时间容差均为 30 ms。探测统计允许 DM 误差最大为 60 pc cm⁻³，严格定位的上限为 25 pc cm⁻³。比较召回率时请核对量化方式、DM 网格和搜索覆盖范围。
 

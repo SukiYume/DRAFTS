@@ -3,7 +3,7 @@
 <p align="center"><strong>把模拟脉冲注入真实 FAST 背景，生成带中心标注的时间–DM 图。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="GPU CuPy" src="https://img.shields.io/badge/GPU-CuPy-238636?style=flat-square">
   <img alt="Output HDF5" src="https://img.shields.io/badge/Output-HDF5-555555?style=flat-square">
 </p>
@@ -14,7 +14,7 @@
 
 ## 生成流程
 
-`generate.sh` 为同一注入场景生成多个时间尺度和 DM 窗口的训练图。每张图用 1024 个 DM 试探值，相邻两行合为一个 DM 像素。程序对注入图与背景图应用相同掩码，按净响应标注脉冲。
+每个注入场景生成多个时间尺度和 DM 窗口的训练图。每张图用 1024 个 DM 试探值，相邻两行合为一个 DM 像素。注入图与背景图共用掩码，按净响应标注脉冲。
 
 ```mermaid
 flowchart LR
@@ -24,11 +24,21 @@ flowchart LR
     D --> E["分片合并 · H5 和 JSON"]
 ```
 
-[`generate_injections.py`](generate_injections.py) 用于生成完整的 8 位和 2 位注入 FITS 及真值清单 `truth_manifest.jsonl`。
+模拟脉冲沿冷等离子体色散曲线延迟，采用高斯频谱包络，可叠加子脉冲、闪烁和散射尾。公式与量化方法见[注入信号模型](../injection_benchmark/README.md#注入信号模型)。
+
+| 文件 | 用途 |
+| --- | --- |
+| [`generate.sh`](generate.sh) | 调度各 GPU 生成分片，全部成功后启动合并 |
+| [`multiscale_dataset.py`](multiscale_dataset.py) | 扫描背景、抽取场景参数，生成多尺度图像和标注分片 |
+| [`signal_injection.py`](signal_injection.py) | 构造脉冲时频模板，标定幅度并量化 |
+| [`d-center-binary-core.py`](d-center-binary-core.py) | 在 GPU 上计算 RFI 掩码并消色散 |
+| [`finalize_multiscale.py`](finalize_multiscale.py) | 合并分片，导出 H5 和逐帧标注 JSON |
+| [`preview_multiscale.py`](preview_multiscale.py) | 预览 H5 图像和标注中心 |
+| [`generate_injections.py`](generate_injections.py) | 单独生成完整的 8 位和 2 位注入 FITS 及真值清单 `truth_manifest.jsonl` |
 
 ## 安装与输入
 
-在本目录运行命令。使用 Python 3.11 和 NVIDIA GPU，按 CUDA 版本选择 CuPy。下例使用 CUDA 12。
+在本目录运行命令。使用 Python 3.10+ 和 NVIDIA GPU，按 CUDA 版本选择 CuPy。下例使用 CUDA 12。
 
 ```bash
 python -m pip install -r requirements.txt

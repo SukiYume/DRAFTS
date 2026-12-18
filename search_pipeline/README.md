@@ -3,19 +3,19 @@
 <p align="center"><strong>在 FAST 观测中进行 GPU 盲搜或固定 DM 搜索。</strong><br>本目录自包含，可独立运行。</p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="GPU CUDA" src="https://img.shields.io/badge/GPU-CUDA-238636?style=flat-square">
   <img alt="Input PSRFITS" src="https://img.shields.io/badge/Input-PSRFITS-555555?style=flat-square">
 </p>
 
-<p align="center"><a href="#盲搜">盲搜</a> · <a href="#固定-dm">固定 DM</a> · <a href="#pbs-批量提交">PBS 批量提交</a> · <a href="#辅助脚本">辅助脚本</a></p>
+<p align="center"><a href="#盲搜">盲搜</a> · <a href="#固定-dm">固定 DM</a> · <a href="#pbs-批量提交">PBS 批量提交</a> · <a href="#辅助脚本">辅助脚本</a> · <a href="#常见问题">常见问题</a></p>
 
 ---
 
-在本目录运行命令。下例使用 Linux、Python 3.11、NVIDIA GPU 和 CUDA Toolkit 12.6。其他 CUDA 版本请按 [PyTorch](https://pytorch.org/get-started/locally/) 和 [CuPy](https://docs.cupy.dev/en/stable/install.html) 的说明选择对应构建。
+在本目录运行命令。下例使用 Linux、Python 3.10+、NVIDIA GPU 和 CUDA Toolkit 12.6。其他 CUDA 版本请按 [PyTorch](https://pytorch.org/get-started/locally/) 和 [CuPy](https://docs.cupy.dev/en/stable/install.html) 的说明选择对应构建。
 
 ```bash
-python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
 ```
@@ -100,7 +100,7 @@ python c-manifest-summary.py --root ./runs/blind --csv ./candidates.csv
 - `signal_mjd` 是候选到达时间（MJD），`toa_sec` 是相对当前处理块起点的秒数。`dm`、`det_score`、`class_score` 分别给出色散量、检测置信度和两次分类中较低的正类概率。
 - `freq_slice` 的 `0`、`1`、`2` 分别表示全带、低半带和高半带。同一脉冲可触发多条记录，按 `signal_mjd` 和 `dm` 交叉核对，再用 `jpg_path` 和 `npy_path` 查看候选。
 - `snr` 是掩码时频切片全频平均轮廓的峰值信噪比，同一切片的候选共用该值。
-- 显示 `0 pending` 时，核对输入目录、波束、段号和完成日志。示例中的 `blind_bad_fits.log` 记录读取失败并用窗口内采样补齐的文件。
+- 示例中的 `blind_bad_fits.log` 记录读取失败并用窗口内采样补齐的文件。
 
 ## 固定 DM
 
@@ -129,7 +129,9 @@ CUDA_VISIBLE_DEVICES=0 python d-dm-time.py 0
 
 ## PBS 批量提交
 
-先在目标入口设置 `section_num`，保留单独一行的整数写法，例如 `section_num = 32,`。仅有一个波束任务且 FITS 直接位于输入目录时，程序按连续文件分段并补读色散余量。其他情况按整波束分配，空段会直接退出。
+为单个目标保留配置时，可在本目录复制通用入口，命名为 `d-center-binary-gate-<target>.py` 或 `d-dm-time-<target>.py`，只改底部配置。这两种文件名已列入 `.gitignore`。
+
+用 `section_num` 设置总段数。仅有一个波束任务且 FITS 直接位于输入目录时，程序按连续文件分段并补读色散余量。其他情况按整波束分配。
 
 批量扫描多个目录时，两个入口都可设 `data_path = None` 并填写 `data_paths`。固定 DM 还可用 `data_paths_file` 逐行列出目录。盲搜可用 [`c-manifest-build.py`](c-manifest-build.py) 预先扫描观测，生成任务清单。
 
@@ -139,10 +141,10 @@ python c-manifest-build.py --data-path ./observations --beam-filter all --output
 
 使用清单时，在盲搜入口设置 `data_path = None` 和 `task_manifest = './tasks.json'`。入口优先读取已有清单，波束由生成清单时的 `--beam-filter` 决定。直接扫描 `data_paths` 时设 `task_manifest = None`。
 
-[`s-pbsspt.py`](s-pbsspt.py) 从所选入口读取总段数。下例分别预览两种作业，`--nodes 1:2` 表示在编号 1 的节点上安排两个单 GPU 作业。每张卡默认逐段执行。
+[`s-pbsspt.py`](s-pbsspt.py) 从入口读取总段数，均分给单 GPU 作业。`--nodes 1:8,2:8` 在两个节点上各安排 8 个作业，32 段时每个作业分到 2 段。`--workers-per-gpu` 限制每张卡并发的搜索进程数，默认 `1`，下例盲搜用 `2` 并行处理两段。
 
 ```bash
-python s-pbsspt.py --script d-center-binary-gate.py --nodes 1:2 --job-name blind --dry-run
+python s-pbsspt.py --script d-center-binary-gate.py --nodes 1:8,2:8 --workers-per-gpu 2 --job-name blind --dry-run
 python s-pbsspt.py --script d-dm-time.py --nodes 1:2 --job-name fixed --dry-run
 ```
 
@@ -153,7 +155,26 @@ python s-pbsspt.py --script d-dm-time.py --nodes 1:2 --job-name fixed --dry-run
 - `t-blind-section.py` 和 `t-blind-batch.sh` 用于无 PBS 的单机盲搜测试，分别支持单段命令行配置和多卡批处理。
 - `t-binary-bench.sh` 比较 Tiny 和 Small 分类器的固定 DM 搜索结果，默认 `CLEAN_OUTPUT=1` 会清理对应任务的输出。
 - `c-data-check.py` 将每组 5 个 8 位 FITS 画成瀑布图。`c-manifest-summary.py` 可用 `--json` 另存候选清单。
-- `search_xzdata/` 中的 `run_fixed_dm_xz.sh` 按清单调度 `.fits.xz` 解压和固定 DM 作业，`fixed_dm_runner.py` 执行单段搜索。`extract_xz.sh` 也可独立按目录或文件列表解压。
+- `extract_xz.sh` 可按目录或文件列表解压 `.fits.xz`，`search_xzdata/fixed_dm_runner.py` 执行单段固定 DM 搜索。
+
+[`search_xzdata/run_fixed_dm_xz.sh`](search_xzdata/run_fixed_dm_xz.sh) 用 `XZ_SEARCH_ROOT` 指定工作目录，`XZ_SEARCH_MANIFEST` 指向以下表头的 TSV 清单。
+```text
+unit_id	obs_id	beam	source_dir	prefix	expected_files	sections
+```
+`list` 列出任务，`start <unit_id>` 解压并提交 PBS 搜索，`status <unit_id>` 查看进度。`discard-empty <unit_id>` 仅清理已全部成功、处于 `WAIT_TOA` 且无 JPG 或 NPY 的任务暂存目录，保留原始压缩文件。
+
+## 常见问题
+
+| 现象 | 检查与处理 |
+| --- | --- |
+| CUDA OOM | 先将 `--workers-per-gpu` 降至 `1`。盲搜仍超显存时可分区间搜索，每个区间的 `dm_range / dm_step` 须为 1024 的正整数倍 |
+| 盲搜显示 `0 pending` | 核对 `data_path`、波束和段号。已完成的任务会按 `log_file` 跳过，新搜索使用独立日志和输出目录 |
+| 加载检测器时出现 `KeyError` | 将 `detector_type` 设为 `centernet_conv_tiny` 或 `centernet_conv_small` |
+| 提交器读不到总段数 | 入口中只保留一行 `section_num = N,`，将 `N` 换成正整数并保留逗号 |
+| 部分段没有任务 | 按整波束分配时，`section_num` 大于波束任务数会产生空段。将段数调到任务数以内 |
+| `cupy` 导入或 CUDA 初始化失败 | 核对驱动与 CUDA Toolkit 版本，CUDA 12.x 环境安装 `cupy-cuda12x` |
+| `models/` 缺少权重 | 按上方下载命令获取分类器，盲搜还需检测器。从本目录运行并核对权重路径 |
+| 加载权重时参数形状不匹配 | 核对 `detector_type` 和 `classifier_name`，选择与各自权重一致的骨干网络 |
 
 ---
 

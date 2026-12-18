@@ -3,7 +3,7 @@
 <p align="center"><strong>用 CenterNet 在时间–DM 图上定位单脉冲，输出到达时间与 DM 对应的像素中心。</strong><br>本目录可独立运行。</p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="Detector CenterNet" src="https://img.shields.io/badge/Detector-CenterNet-238636?style=flat-square">
   <img alt="Training PyTorch" src="https://img.shields.io/badge/Training-PyTorch-ca4828?style=flat-square">
 </p>
@@ -18,7 +18,7 @@ CenterNet 从单通道时间–DM 图预测中心热图和亚像素偏移。验�
 
 ## 安装与数据
 
-在本目录使用 Python 3.11，先安装匹配 CUDA 的 PyTorch 和 torchvision，再安装其余依赖。
+在本目录使用 Python 3.10+，先安装匹配 CUDA 的 PyTorch 和 torchvision，再安装其余依赖。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -77,6 +77,11 @@ python centernet_infer.py --data-path ./Data --backbone convnext_tiny \
 
 - `best_model.pth` 和 `best_model_ema.pth` 分别保存最佳验证轮次的模型和指数移动平均（EMA）权重。`swa_model_ema.pth` 保存末段 EMA 权重的平均值。训练参数和指标分别见 `args.json` 和 `logs_centernet.json`。
 - 微调时用 `--init-weights` 指定模型权重，续训时用 `--resume` 指定 `last_checkpoint.pth`。离线从头训练可加 `--no-pretrained`。
+
+**部署到搜索目录**
+
+- 将选定的 `best_model_ema.pth` 复制到 `search_pipeline/models/`，以 `detector.pth` 保存。
+- 在 `d-center-binary-gate.py` 底部设置 `detector_ckpt = './models/detector.pth'`，核对 `detector_type`。骨干 `convnext_tiny` 对应 `centernet_conv_tiny`，`convnext_small` 对应 `centernet_conv_small`。
 
 ---
 

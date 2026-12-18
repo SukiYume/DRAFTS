@@ -9,7 +9,7 @@
 <p align="center"><strong>Deep learning-based RAdio Fast Transient Search pipeline</strong></p>
 
 <p align="center">
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11-3776ab?style=flat-square">
+  <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square">
   <img alt="Data PSRFITS" src="https://img.shields.io/badge/Data-PSRFITS-555555?style=flat-square">
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-238636?style=flat-square"></a>
   <a href="https://arxiv.org/abs/2410.03200"><img alt="arXiv:2410.03200" src="https://img.shields.io/badge/arXiv-2410.03200-b31b1b?style=flat-square"></a>
@@ -53,14 +53,14 @@ flowchart LR
 
 ### 1. 安装搜索环境
 
-下例使用 Linux、Bash、Python 3.11、NVIDIA GPU 和 CUDA Toolkit 12.6。其他 CUDA 版本请按 [PyTorch](https://pytorch.org/get-started/locally/) 和 [CuPy](https://docs.cupy.dev/en/stable/install.html) 的安装说明选择对应构建。
+下例使用 Linux、Bash、Python 3.10+、NVIDIA GPU 和 CUDA Toolkit 12.6。其他 CUDA 版本请按 [PyTorch](https://pytorch.org/get-started/locally/) 和 [CuPy](https://docs.cupy.dev/en/stable/install.html) 的安装说明选择对应构建。
 
 ```bash
 git clone https://github.com/SukiYume/DRAFTS.git
 cd DRAFTS/search_pipeline
-python3.11 -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
 python -m pip install -r requirements.txt
 python -m pip install cupy-cuda12x
 python - <<'PY'
@@ -123,7 +123,7 @@ CUDA_VISIBLE_DEVICES=0 python d-dm-time.py 0
 
 使用 DRAFTS 开展研究时，请引用 Zhang et al. (2025), [ApJS, 276, 20](https://doi.org/10.3847/1538-4365/ad8f31)（[arXiv:2410.03200](https://arxiv.org/abs/2410.03200)），并记录观测范围、模型权重、DM 网格、过滤开关和阈值。
 
-将以下 BibTeX 条目复制到 `.bib` 文件，在正文中使用 `\cite{2025ApJS..276...20Z}`。AASTeX 提供 `\apjs` 宏，其他模板可将期刊名写为 `The Astrophysical Journal Supplement Series`。
+将条目存入 `.bib` 文件并用 `\cite{2025ApJS..276...20Z}` 引用，若模板缺少 `\apjs` 宏，可将它替换为 `The Astrophysical Journal Supplement Series`。
 
 ```bibtex
 @ARTICLE{2025ApJS..276...20Z,
